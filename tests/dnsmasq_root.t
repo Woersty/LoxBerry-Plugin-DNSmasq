@@ -157,6 +157,51 @@ my $empty = tempdir(CLEANUP => 1);
 ok(!DNSmasqPlugin::migrate_legacy($empty), 'migration: nothing to do without old files');
 ok(DNSmasqPlugin::defaults()->{DNS}, 'load: defaults on a fresh install');
 
+# --- Coexistence with Weather4Lox (/etc/dnsmasq.d/weather4lox.conf) ---------------------------
+{
+    my $d = tempdir(CLEANUP => 1);
+    local %main::P = (%main::P, confdir => "$d/dnsmasq.d", conffile => "$d/dnsmasq.d/loxberry-dnsmasq.conf",
+        hostsdir => "$d/h", hostsfile => "$d/h/hosts", statedir => "$d/s", leasefile => "$d/s/l", status => "$d/s/st",
+        w4lconf => "$d/dnsmasq.d/weather4lox.conf");
+    mkdir "$d/dnsmasq.d"; mkdir "$d/h";
+    for my $f ($main::P{conffile}, $main::P{hostsfile}, $main::P{w4lconf}) { open(my $o, '>', $f) or die; print $o "x\n"; close $o; }
+    no warnings "once";
+    local $main::DRY_SERVICES = 1;
+    my $r = main::cmd_stop();
+    ok(-f $main::P{w4lconf}, 'stop: weather4lox.conf is not removed');
+    ok(!-e $main::P{conffile} && !-e $main::P{hostsfile}, 'stop: own files are removed');
+    is_deeply($r->{messages}, ['weather4lox_restart'], 'stop: dnsmasq is restarted, not stopped, while Weather4Lox needs it');
+    $r = main::cmd_remove();
+    ok(-f $main::P{w4lconf}, 'remove (uninstall): weather4lox.conf is not removed');
+    unlink $main::P{w4lconf};
+    $r = main::cmd_stop();
+    is_deeply($r->{messages}, ['stopped'], 'stop: dnsmasq is stopped if Weather4Lox is not there');
+
+    is_deeply([main::test_args_full()], ['dnsmasq', '--test', "--conf-dir=$d/dnsmasq.d,*.conf"],
+        'dnsmasq --test reads the conf directory explicitly (Debian passes it only via /etc/default/dnsmasq)');
+    like(join(' ', main::test_args_own()), qr{--conf-file=\Q$d\E/dnsmasq\.d/loxberry-dnsmasq\.conf$}, 'own file is tested alone');
+    SKIP: {
+        skip 'needs a POSIX shell', 6 if $^O eq 'MSWin32';
+        # fake dnsmasq: "bad" file in the conf dir makes the full test fail, the own file alone is fine
+        my $bin = tempdir(CLEANUP => 1);
+        open(my $o, '>', "$bin/dnsmasq") or die;
+        print $o "#!/bin/sh\ncase \"\$*\" in *--conf-dir=*) [ -e '$d/dnsmasq.d/zz-bad.conf' ] && { echo 'bad option at line 1 of zz-bad.conf'; exit 1; };; esac\ncase \"\$*\" in *--conf-file=*) grep -q bogus '$main::P{conffile}' && exit 1;; esac\nexit 0\n";
+        close $o; chmod 0755, "$bin/dnsmasq";
+        local $ENV{PATH} = "$bin:$ENV{PATH}";
+        my ($rc, $out, $own) = main::test_dnsmasq();
+        is($rc, 0, 'test_dnsmasq: ok if all files are fine');
+        open($o, '>', "$d/dnsmasq.d/zz-bad.conf") or die; print $o "x\n"; close $o;
+        ($rc, $out, $own) = main::test_dnsmasq();
+        isnt($rc, 0, 'test_dnsmasq: another file in the conf directory makes it fail');
+        like($out, qr/zz-bad\.conf/, 'test_dnsmasq: output names the file');
+        is($own, 1, 'test_dnsmasq: own file is reported as fine');
+        open($o, '>', $main::P{conffile}) or die; print $o "bogus\n"; close $o;
+        ($rc, $out, $own) = main::test_dnsmasq();
+        isnt($rc, 0, 'test_dnsmasq: fails with own bad file');
+        is($own, 0, 'test_dnsmasq: own file is reported as bad');
+    }
+}
+
 # --- sudoers: exactly one rule, only the helper -----------------------------------------
 my @rules = grep { !/^\s*(#|$)/ } split /\n/, read_file("$root/sudoers/sudoers");
 is(scalar @rules, 1, 'sudoers: exactly one active rule');
@@ -195,7 +240,7 @@ my %jsused = map { $_ => 1 } grep { !/_$/ } $js =~ /\btr\("([A-Za-z0-9_]+)"/g;  
 is_deeply([grep { !exists $en->{"JS.$_"} } sort keys %jsused], [], 'js: all texts exist in the language files');
 # every error reason the helper and the CGI can produce has a text
 for my $r (qw(invalid_hostname invalid_ip invalid_time invalid_mac invalid_interface invalid_number config_unreadable
-              config_invalid_json empty_configuration mkdir_failed write_failed dnsmasq_test_failed start_failed
+              config_invalid_json empty_configuration mkdir_failed write_failed dnsmasq_test_failed dnsmasq_test_failed_other start_failed
               helper_failed forbidden_characters option_not_allowed forbidden invalid_json save_failed)) {
     ok(exists $en->{"JS.ERR_$r"}, "language: text for reason $r");
 }

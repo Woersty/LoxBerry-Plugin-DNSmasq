@@ -285,8 +285,26 @@ sub capture {
     return ($? >> 8, defined $o ? $o : "");
 }
 
-sub restart_dnsmasq { return run_cmd('systemctl', 'restart', 'dnsmasq') == 0 || run_cmd('service', 'dnsmasq', 'restart') == 0; }
-sub stop_dnsmasq    { return run_cmd('systemctl', 'stop', 'dnsmasq') == 0 || run_cmd('service', 'dnsmasq', 'stop') == 0; }
+our $DRY_SERVICES = 0;                                # tests only: do not touch the real service
+sub restart_dnsmasq { return 1 if $DRY_SERVICES; return run_cmd('systemctl', 'restart', 'dnsmasq') == 0 || run_cmd('service', 'dnsmasq', 'restart') == 0; }
+sub stop_dnsmasq    { return 1 if $DRY_SERVICES; return run_cmd('systemctl', 'stop', 'dnsmasq') == 0 || run_cmd('service', 'dnsmasq', 'stop') == 0; }
+
+# Arguments for "dnsmasq --test". On Debian the init script passes the conf-dir
+# from /etc/default/dnsmasq (CONFIG_DIR) as a command line option, so a plain
+# "dnsmasq --test" would not read /etc/dnsmasq.d at all and always succeed. Add it
+# explicitly; reading a directory twice (main config has conf-dir as well) is harmless.
+sub test_args_full { return ('dnsmasq', '--test', "--conf-dir=$P{confdir},*.conf"); }
+sub test_args_own  { return ('dnsmasq', '--test', "--conf-file=$P{conffile}"); }
+
+# Tests all of /etc/dnsmasq.d (our file plus e.g. weather4lox.conf). If that fails,
+# tests our file alone, to tell "our file is bad" from "another file is bad".
+# Returns (exit code, output, own file ok).
+sub test_dnsmasq {
+    my ($rc, $out) = capture(test_args_full());
+    return ($rc, $out, 0) if $rc == 0;
+    my ($rc2) = capture(test_args_own());
+    return ($rc, $out, $rc2 == 0 ? 1 : 0);
+}
 
 # dnsmasq must read /etc/dnsmasq.d/*.conf. Debian ships that, but make sure.
 sub ensure_conf_dir {
@@ -360,10 +378,10 @@ sub cmd_apply {
         push @{$r{errors}}, { field => "system", reason => "write_failed" };
         return \%r;
     }
-    my ($rc, $out) = capture('dnsmasq', '--test');
+    my ($rc, $out, $own_ok) = test_dnsmasq();
     if ($rc != 0) {
         $out =~ s/\s+$//;
-        push @{$r{errors}}, { field => "dnsmasq", reason => "dnsmasq_test_failed", value => $out };
+        push @{$r{errors}}, { field => "dnsmasq", reason => ($own_ok ? "dnsmasq_test_failed_other" : "dnsmasq_test_failed"), value => $out };
         if (defined $oldconf) { write_atomic($P{conffile}, $oldconf, 0644); } else { unlink $P{conffile}; }
         if (defined $oldhosts) { write_atomic($P{hostsfile}, $oldhosts, 0644); }
         push @{$r{messages}}, "previous_restored";
