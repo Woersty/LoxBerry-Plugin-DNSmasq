@@ -1,0 +1,161 @@
+<link rel="stylesheet" href="/plugins/<TMPL_VAR PLUGINDIR>/dnsmasq.css">
+<div class="dm" id="dm">
+
+<div id="dm_report" class="dm-report" role="status"></div>
+
+<TMPL_IF FORM_MAIN>
+<div class="lb-card">
+  <h3><TMPL_VAR UI.TITLE_STATUS></h3>
+  <div class="lb-form-row">
+    <span class="lb-form-label"><TMPL_VAR UI.LABEL_SERVICE></span>
+    <span class="lb-form-field"><span id="dm_status" class="dm-badge">...</span></span>
+  </div>
+  <div class="lb-form-row">
+    <label class="lb-form-label" for="f_enabled"><TMPL_VAR UI.LABEL_ENABLED></label>
+    <div class="lb-form-field"><input type="checkbox" id="f_enabled"></div>
+    <div class="lb-form-help hint"><TMPL_VAR UI.HELP_ENABLED></div>
+  </div>
+</div>
+
+<div class="lb-card">
+  <h3><TMPL_VAR UI.TITLE_DNS></h3>
+  <div class="lb-form-row">
+    <label class="lb-form-label" for="f_domain"><TMPL_VAR UI.LABEL_DOMAIN></label>
+    <div class="lb-form-field"><input class="lb-input" type="text" id="f_domain" placeholder="home.lan" autocomplete="off"></div>
+  </div>
+  <div class="lb-form-row">
+    <label class="lb-form-label" for="f_local_domain"><TMPL_VAR UI.LABEL_LOCAL_DOMAIN></label>
+    <div class="lb-form-field"><input type="checkbox" id="f_local_domain"></div>
+    <div class="lb-form-help hint"><TMPL_VAR UI.HELP_LOCAL_DOMAIN></div>
+  </div>
+  <div class="lb-form-row">
+    <label class="lb-form-label" for="f_upstream"><TMPL_VAR UI.LABEL_UPSTREAM></label>
+    <div class="lb-form-field"><textarea class="lb-textarea" id="f_upstream" rows="3" placeholder="1.1.1.1"></textarea></div>
+    <div class="lb-form-help hint"><TMPL_VAR UI.HELP_UPSTREAM></div>
+  </div>
+  <div class="lb-form-row">
+    <label class="lb-form-label" for="f_interfaces"><TMPL_VAR UI.LABEL_INTERFACES></label>
+    <div class="lb-form-field"><input class="lb-input" type="text" id="f_interfaces" placeholder="eth0" autocomplete="off"></div>
+    <div class="lb-form-help hint"><TMPL_VAR UI.HELP_INTERFACES></div>
+  </div>
+  <div class="lb-form-row">
+    <label class="lb-form-label" for="f_cache_size"><TMPL_VAR UI.LABEL_CACHE_SIZE></label>
+    <div class="lb-form-field"><input class="lb-input" type="text" inputmode="numeric" id="f_cache_size" placeholder="150" autocomplete="off"></div>
+  </div>
+  <div class="lb-form-row">
+    <span class="lb-form-label"><TMPL_VAR UI.LABEL_OPTIONS></span>
+    <div class="lb-form-field dm-checks">
+      <label><input type="checkbox" id="f_no_hosts"> <TMPL_VAR UI.OPT_NO_HOSTS></label>
+      <label><input type="checkbox" id="f_no_resolv"> <TMPL_VAR UI.OPT_NO_RESOLV></label>
+      <label><input type="checkbox" id="f_no_poll"> <TMPL_VAR UI.OPT_NO_POLL></label>
+      <label><input type="checkbox" id="f_bogus_priv"> <TMPL_VAR UI.OPT_BOGUS_PRIV></label>
+      <label><input type="checkbox" id="f_domain_needed"> <TMPL_VAR UI.OPT_DOMAIN_NEEDED></label>
+      <label><input type="checkbox" id="f_expand_hosts"> <TMPL_VAR UI.OPT_EXPAND_HOSTS></label>
+      <label><input type="checkbox" id="f_log_queries"> <TMPL_VAR UI.OPT_LOG_QUERIES></label>
+    </div>
+  </div>
+</div>
+
+<div class="lb-card">
+  <h3><TMPL_VAR UI.TITLE_DHCP></h3>
+  <div class="lb-form-row">
+    <label class="lb-form-label" for="f_dhcp_enabled"><TMPL_VAR UI.LABEL_DHCP_ENABLED></label>
+    <div class="lb-form-field"><input type="checkbox" id="f_dhcp_enabled"></div>
+    <div class="lb-form-help hint"><TMPL_VAR UI.HELP_DHCP_ENABLED></div>
+  </div>
+  <div id="dm_dhcp_fields">
+    <div class="lb-form-row">
+      <label class="lb-form-label" for="f_range_start"><TMPL_VAR UI.LABEL_RANGE_START></label>
+      <div class="lb-form-field"><input class="lb-input" type="text" id="f_range_start" placeholder="192.168.1.100" autocomplete="off"></div>
+    </div>
+    <div class="lb-form-row">
+      <label class="lb-form-label" for="f_range_end"><TMPL_VAR UI.LABEL_RANGE_END></label>
+      <div class="lb-form-field"><input class="lb-input" type="text" id="f_range_end" placeholder="192.168.1.200" autocomplete="off"></div>
+    </div>
+    <div class="lb-form-row">
+      <label class="lb-form-label" for="f_lease_time"><TMPL_VAR UI.LABEL_LEASE_TIME></label>
+      <div class="lb-form-field"><input class="lb-input" type="text" id="f_lease_time" placeholder="12h" autocomplete="off"></div>
+      <div class="lb-form-help hint"><TMPL_VAR UI.HELP_LEASE_TIME></div>
+    </div>
+    <div class="lb-form-row">
+      <label class="lb-form-label" for="f_router"><TMPL_VAR UI.LABEL_ROUTER></label>
+      <div class="lb-form-field"><input class="lb-input" type="text" id="f_router" placeholder="192.168.1.1" autocomplete="off"></div>
+    </div>
+    <div class="lb-form-row">
+      <label class="lb-form-label" for="f_dns_servers"><TMPL_VAR UI.LABEL_DNS_SERVERS></label>
+      <div class="lb-form-field"><textarea class="lb-textarea" id="f_dns_servers" rows="2"></textarea></div>
+      <div class="lb-form-help hint"><TMPL_VAR UI.HELP_DNS_SERVERS></div>
+    </div>
+    <div class="lb-form-row">
+      <label class="lb-form-label" for="f_ntp_servers"><TMPL_VAR UI.LABEL_NTP_SERVERS></label>
+      <div class="lb-form-field"><textarea class="lb-textarea" id="f_ntp_servers" rows="2"></textarea></div>
+    </div>
+    <div class="lb-form-row">
+      <label class="lb-form-label" for="f_authoritative"><TMPL_VAR UI.LABEL_AUTHORITATIVE></label>
+      <div class="lb-form-field"><input type="checkbox" id="f_authoritative"></div>
+      <div class="lb-form-help hint"><TMPL_VAR UI.HELP_AUTHORITATIVE></div>
+    </div>
+    <h4><TMPL_VAR UI.TITLE_STATIC></h4>
+    <div class="lb-table-scroll" style="overflow-x:auto">
+      <table class="lb-table dm-table" id="dm_static">
+        <thead><tr><th><TMPL_VAR UI.COL_MAC></th><th><TMPL_VAR UI.COL_IP></th><th><TMPL_VAR UI.COL_NAME></th><th><TMPL_VAR UI.COL_LEASE></th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div class="lb-actions"><button type="button" class="lb-btn" id="dm_add_static"><TMPL_VAR UI.BTN_ADD></button></div>
+  </div>
+</div>
+
+<div class="lb-card">
+  <h3><TMPL_VAR UI.TITLE_HOSTS></h3>
+  <div class="lb-form-help hint"><TMPL_VAR UI.HELP_HOSTS></div>
+  <div class="lb-table-scroll" style="overflow-x:auto">
+    <table class="lb-table dm-table" id="dm_hosts">
+      <thead><tr><th><TMPL_VAR UI.COL_IP></th><th><TMPL_VAR UI.COL_NAMES></th><th></th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+  <div class="lb-actions"><button type="button" class="lb-btn" id="dm_add_host"><TMPL_VAR UI.BTN_ADD></button></div>
+</div>
+
+<div class="lb-card">
+  <h3><TMPL_VAR UI.TITLE_EXTRA></h3>
+  <div class="lb-form-help hint"><TMPL_VAR UI.HELP_EXTRA></div>
+  <textarea class="lb-textarea" id="f_extra" rows="6" style="width:100%"></textarea>
+</div>
+
+<div class="lb-actions">
+  <button type="button" class="lb-btn lb-btn-primary" id="dm_save"><TMPL_VAR UI.BTN_SAVE></button>
+  <button type="button" class="lb-btn lb-btn-danger" id="dm_stop"><TMPL_VAR UI.BTN_STOP></button>
+</div>
+</TMPL_IF>
+
+<TMPL_IF FORM_LEASES>
+<div class="lb-card">
+  <h3><TMPL_VAR UI.TITLE_LEASES></h3>
+  <div class="lb-table-scroll" style="overflow-x:auto">
+    <table class="lb-table dm-table" id="dm_leases">
+      <thead><tr><th><TMPL_VAR UI.COL_IP></th><th><TMPL_VAR UI.COL_MAC></th><th><TMPL_VAR UI.COL_NAME></th><th><TMPL_VAR UI.COL_EXPIRES></th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+  <div class="lb-form-help hint" id="dm_leases_info"></div>
+  <div class="lb-actions"><button type="button" class="lb-btn" id="dm_leases_reload"><TMPL_VAR UI.BTN_RELOAD></button></div>
+</div>
+</TMPL_IF>
+
+<TMPL_IF FORM_LOG>
+<div class="lb-card">
+  <h3><TMPL_VAR UI.TITLE_LOG></h3>
+  <TMPL_VAR LOGLIST>
+</div>
+</TMPL_IF>
+
+</div>
+
+<script>
+var DM_I18N = <TMPL_VAR I18N_JSON>;
+var DM_FORM = "<TMPL_VAR FORM_NAME>";
+var DM_URL = "index.cgi";
+</script>
+<script src="/plugins/<TMPL_VAR PLUGINDIR>/dnsmasq.js"></script>

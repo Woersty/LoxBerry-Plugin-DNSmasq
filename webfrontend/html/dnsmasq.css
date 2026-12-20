@@ -1,0 +1,28 @@
+/* DNSmasq plugin: small additions to the LoxBerry design. Colors and spacing come
+   from the design tokens; the fallbacks are used on old LoxBerry versions without DS. */
+.dm { max-width: 60rem; margin: 0 auto; }
+.dm * { box-sizing: border-box; }
+.dm .lb-card { padding: 1rem; margin: 0 0 1rem 0; border: 1px solid var(--lb-card-border, #ddd); border-radius: 8px; background: var(--lb-card-bg, #fff); }
+.dm h3 { margin: 0 0 .75rem 0; }
+.dm .lb-form-row { display: flex; flex-wrap: wrap; gap: .25rem .75rem; align-items: center; margin: .5rem 0; }
+.dm .lb-form-label { flex: 0 0 11rem; }
+.dm .lb-form-field { flex: 1 1 14rem; }
+.dm .lb-input, .dm .lb-select, .dm .lb-textarea { width: 100%; padding: .4rem; }
+.dm .lb-textarea { font-family: monospace; min-height: 5rem; }
+.dm .lb-form-help { flex: 1 1 100%; font-size: .85em; opacity: .75; }
+.dm .lb-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: 1rem; }
+.dm .lb-btn { padding: .5rem 1rem; cursor: pointer; }
+.dm-badge { display: inline-block; padding: .15rem .6rem; border-radius: 1rem; font-weight: bold; color: #fff; background: #888; }
+.dm-badge.on { background: #2e7d32; }
+.dm-badge.off { background: #c62828; }
+.dm-checks { display: flex; flex-wrap: wrap; gap: .25rem 1.5rem; }
+.dm-table { width: 100%; border-collapse: collapse; }
+.dm-table th, .dm-table td { padding: .3rem .4rem; text-align: left; border-bottom: 1px solid var(--lb-card-border, #ddd); }
+.dm-table .lb-input { min-width: 6rem; }
+.dm-report { display: none; margin-bottom: 1rem; padding: .75rem 1rem; border-radius: 8px; border: 1px solid #aaa; }
+.dm-report.ok { display: block; border-color: #2e7d32; }
+.dm-report.warn { display: block; border-color: #ef6c00; }
+.dm-report.err { display: block; border-color: #c62828; }
+.dm-report ul { margin: .25rem 0 0 1.2rem; padding: 0; }
+.dm-field-error { outline: 2px solid #c62828; }
+@media (max-width: 600px) { .dm .lb-form-label { flex-basis: 100%; } }
