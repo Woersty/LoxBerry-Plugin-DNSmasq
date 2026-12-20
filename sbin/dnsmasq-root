@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/perl
 # dnsmasq-root - the ONLY program the DNSmasq plugin may run as root via sudo.
 #
 # Installed by postroot.sh to <LBHOMEDIR>/sbin/plugins/dnsmasq/dnsmasq-root
@@ -6,286 +6,426 @@
 # name from the plugin's sudoers file. It must never be run from a location
 # that the "loxberry" user can write to.
 #
-# Why: dnsmasq runs as root. If it read the configuration directly from the
+# Why: dnsmasq runs as root. If it read its configuration directly from the
 # plugin's config folder (writable by "loxberry"), "loxberry" could put options
 # like dhcp-script= or conf-file= in there and run code as root.
-# So this helper reads the plugin configuration (as user "loxberry", so that
-# symlinks cannot be used to read other files), checks every line against a
-# whitelist of harmless options, writes the checked result into root-owned
-# files and (re)starts dnsmasq. Everything else is dropped with a warning.
 #
-# Usage: dnsmasq-root <command>
-#   apply    check + install the plugin configuration and restart dnsmasq
-#   boot     like apply if the plugin is enabled (DNSMASQ_USE=on), else stop
+# So this helper reads the plugin's structured configuration (pluginconfig.json)
+# as user "loxberry" (so symlinks cannot be used to read other files), checks
+# every field strictly, generates the dnsmasq configuration itself, filters the
+# free-text "extra options" against a whitelist, writes the result into
+# root-owned files and (re)starts dnsmasq.
+#
+# Usage: dnsmasq-root <command>        (no other arguments are accepted)
+#   check    validate the configuration, change nothing (report only)
+#   apply    validate, install the configuration, restart dnsmasq
+#   boot     like apply if the plugin is enabled, else like stop
 #   stop     remove the plugin configuration and stop dnsmasq
-#   remove   like stop, plus remove all files of this helper (uninstall)
-#   legacy   remove the old /etc/init.d/dnsmasq modification of earlier versions
+#   remove   like stop, plus remove the helper's own state (uninstall)
+#   legacy   remove the old /etc/init.d/dnsmasq modification of plugin < 2026
 #
-# The helper accepts no paths, no options and no shell fragments from the caller.
-# Exit codes: 64 usage, 77 not root, 1 error (old configuration is restored).
+# All commands print one JSON report on stdout:
+#   {"ok":1|0, "errors":[...], "rejected":[...], "messages":[...]}
+# Exit codes: 0 ok, 1 error (old configuration kept/restored), 64 usage, 77 not root.
 
-PLUGIN="dnsmasq"
-LBUSER="loxberry"
+use strict;
+use warnings;
+use JSON::PP ();
+use Socket qw(inet_pton AF_INET AF_INET6);
 
-SELF=$(readlink -f "${BASH_SOURCE[0]}")
-LBHOME=${SELF%/sbin/plugins/*}
-PLUGIN_CFGDIR="$LBHOME/config/plugins/$PLUGIN"
-SRC_DNSMASQ="$PLUGIN_CFGDIR/DNSmasq_dnsmasq.cfg"
-SRC_HOSTS="$PLUGIN_CFGDIR/DNSmasq_hosts.cfg"
-SRC_PLUGIN="$PLUGIN_CFGDIR/DNSmasq.cfg"
+my $PLUGIN   = "dnsmasq";
+my $LBUSER   = "loxberry";
 
-CONFDIR="/etc/dnsmasq.d"
-CONFFILE="$CONFDIR/loxberry-dnsmasq.conf"      # *.conf: read via conf-dir
-HOSTSDIR="/etc/dnsmasq-loxberry"               # NOT in conf-dir (a hosts file is no config file)
-HOSTSFILE="$HOSTSDIR/hosts"
-STATEDIR="/var/lib/dnsmasq-loxberry"
-LEASEFILE="$STATEDIR/dnsmasq.leases"
-W4LCONF="$CONFDIR/weather4lox.conf"            # Weather4Lox cloud emulator, shares dnsmasq
-INITSCRIPT="/etc/init.d/dnsmasq"
+our %P = (
+    confdir   => "/etc/dnsmasq.d",
+    conffile  => "/etc/dnsmasq.d/loxberry-dnsmasq.conf",   # *.conf: read via conf-dir
+    hostsdir  => "/etc/dnsmasq-loxberry",                  # not in conf-dir: a hosts file is no config file
+    hostsfile => "/etc/dnsmasq-loxberry/hosts",
+    statedir  => "/var/lib/dnsmasq-loxberry",
+    leasefile => "/var/lib/dnsmasq-loxberry/dnsmasq.leases",
+    status    => "/var/lib/dnsmasq-loxberry/status.json",
+    w4lconf   => "/etc/dnsmasq.d/weather4lox.conf",        # Weather4Lox cloud emulator shares dnsmasq
+    initsrv   => "/etc/init.d/dnsmasq",
+    maincfg   => "/etc/dnsmasq.conf",
+    defaults  => "/etc/default/dnsmasq",
+);
 
-# --- Whitelist ----------------------------------------------------------------
-# Options without a value:
-ALLOWED_FLAGS=" no-hosts no-resolv no-poll bogus-priv domain-needed expand-hosts \
-filterwin2k strict-order no-negcache bind-interfaces bind-dynamic localise-queries \
-dhcp-authoritative dhcp-rapid-commit dhcp-fqdn dhcp-generate-names log-queries log-dhcp \
-quiet-dhcp quiet-dhcp6 quiet-ra stop-dns-rebind rebind-localhost-ok localmx selfmx \
-local-service all-servers "
-# Options with a value:
-ALLOWED_VALUED=" domain server rev-server local address interface except-interface \
-listen-address no-dhcp-interface dhcp-range dhcp-option dhcp-option-force dhcp-host \
-dhcp-ignore dhcp-ignore-names dhcp-vendorclass dhcp-userclass dhcp-mac dhcp-match \
-dhcp-name-match dhcp-boot dhcp-lease-max dhcp-broadcast local-ttl neg-ttl max-ttl \
-max-cache-ttl min-cache-ttl cache-size dns-forward-max host-record cname srv-host \
-txt-record mx-host mx-target ptr-record bogus-nxdomain ignore-address alias port "
+# --- Whitelist for the free-text "extra options" ------------------------------
 # NOT allowed (examples): dhcp-script, dhcp-luascript, conf-file, conf-dir, user,
 # group, pid-file, log-facility, dhcp-leasefile, addn-hosts, hostsdir, resolv-file,
 # dhcp-hostsfile, dhcp-optsfile, enable-tftp, tftp-root, read-ethers, ...
-# (the helper sets dhcp-leasefile and addn-hosts itself, to root-owned locations)
+our %ALLOWED_FLAG = map { $_ => 1 } qw(
+    no-hosts no-resolv no-poll bogus-priv domain-needed expand-hosts filterwin2k
+    strict-order no-negcache bind-interfaces bind-dynamic localise-queries
+    dhcp-authoritative dhcp-rapid-commit dhcp-fqdn dhcp-generate-names log-queries
+    log-dhcp quiet-dhcp quiet-dhcp6 quiet-ra stop-dns-rebind rebind-localhost-ok
+    localmx selfmx local-service all-servers);
+our %ALLOWED_VALUED = map { $_ => 1 } qw(
+    domain server rev-server local address interface except-interface listen-address
+    no-dhcp-interface dhcp-range dhcp-option dhcp-option-force dhcp-host dhcp-ignore
+    dhcp-ignore-names dhcp-vendorclass dhcp-userclass dhcp-mac dhcp-match
+    dhcp-name-match dhcp-boot dhcp-lease-max dhcp-broadcast local-ttl neg-ttl max-ttl
+    max-cache-ttl min-cache-ttl cache-size dns-forward-max host-record cname srv-host
+    txt-record mx-host mx-target ptr-record bogus-nxdomain ignore-address alias port);
 
-CHAR_RE='^[A-Za-z0-9_.:,/=@*+!~# -]+$'
-IPV4_RE='^(([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.){3}([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])$'
-HOST_RE='^(([a-zA-Z0-9]|[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9])\.)*([A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9-]*[A-Za-z0-9])$'
+my $HOSTNAME_RE = qr/^(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$/;
+my $LABEL_RE    = qr/^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/;
+my $MAC_RE      = qr/^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$/;
+my $TIME_RE     = qr/^(?:[0-9]{1,6}[smhd]?|infinite)$/;
+my $IFACE_RE    = qr/^[A-Za-z0-9._-]{1,15}$/;
+my $EXTRA_CHARS = qr/^[A-Za-z0-9_.:,\/=@*+!~# -]+$/;
 
-say()  { echo "$*"; }
-warn() { echo "WARNING: $*" >&2; }
-fail() { echo "ERROR: $*" >&2; }
-
-# Reads a dnsmasq config from stdin; prints the accepted lines (normalized to
-# "key" or "key=value", comments removed) to stdout, rejected lines as warnings
-# to stderr. Exit code 0 always; the number of rejected lines is in $REJECTED
-# only when the function is not run in a pipe, so callers use the stderr text.
-filter_cfg() {
-    local line key val n=0 rejected=0
-    while IFS= read -r line || [ -n "$line" ]; do
-        n=$((n + 1))
-        line=${line%$'\r'}
-        line=${line//$'\t'/ }
-        line="${line#"${line%%[![:space:]]*}"}"
-        line="${line%"${line##*[![:space:]]}"}"
-        case $line in ''|'#'*) continue ;; esac
-        # A comment starts with # at the beginning or after whitespace.
-        if [[ $line =~ ^([^#]*[^#[:space:]])[[:space:]]+#.*$ ]]; then
-            line=${BASH_REMATCH[1]}
-        fi
-        if ! [[ $line =~ $CHAR_RE ]]; then
-            warn "config line $n rejected (forbidden characters)"
-            continue
-        fi
-        if [[ $line == *=* ]]; then
-            key=${line%%=*}
-            val=${line#*=}
-            key="${key%"${key##*[![:space:]]}"}"
-            val="${val#"${val%%[![:space:]]*}"}"
-            if [ -z "$val" ] || [[ $ALLOWED_VALUED != *" $key "* ]]; then
-                warn "config line $n rejected (option '$key' is not allowed)"
-                continue
-            fi
-            printf '%s=%s\n' "$key" "$val"
-        else
-            key=$line
-            if [[ $ALLOWED_FLAGS != *" $key "* ]]; then
-                warn "config line $n rejected (option '$key' is not allowed)"
-                continue
-            fi
-            printf '%s\n' "$key"
-        fi
-    done
+sub is_ip {
+    my ($ip, $v6ok) = @_;
+    return 0 unless defined $ip && $ip =~ /^[0-9A-Fa-f.:]+$/;
+    return 1 if $ip =~ /^[0-9.]+$/ && defined inet_pton(AF_INET, $ip) && $ip !~ /(?:^|\.)0[0-9]/;
+    return 1 if $v6ok && $ip =~ /:/ && defined inet_pton(AF_INET6, $ip);
+    return 0;
 }
 
-# Reads a hosts file from stdin; prints "IPv4 name [name ...]" lines.
-filter_hosts() {
-    local line n=0 ip name ok
-    local -a fields
-    while IFS= read -r line || [ -n "$line" ]; do
-        n=$((n + 1))
-        line=${line%$'\r'}
-        line=${line//$'\t'/ }
-        line=${line%%#*}
-        read -r -a fields <<< "$line"
-        [ ${#fields[@]} -gt 0 ] || continue
-        ip=${fields[0]}
-        if ! [[ $ip =~ $IPV4_RE ]]; then
-            warn "hosts line $n rejected (invalid IPv4 address)"
-            continue
-        fi
-        ok=1
-        for name in "${fields[@]:1}"; do
-            [[ $name =~ $HOST_RE ]] || ok=0
-        done
-        if [ $ok -ne 1 ]; then
-            warn "hosts line $n rejected (invalid host name)"
-            continue
-        fi
-        echo "${fields[*]}"
-    done
+# --- Free-text options: whitelist ---------------------------------------------
+# Returns (\@accepted_lines, \@rejected) ; rejected = [{line=>N, text=>..., reason=>...}]
+sub filter_extra {
+    my ($text) = @_;
+    my (@ok, @rej);
+    my $n = 0;
+    for my $raw (split /\n/, (defined $text ? $text : "")) {
+        $n++;
+        my $line = $raw;
+        $line =~ s/\r$//;
+        $line =~ s/\t/ /g;
+        $line =~ s/^\s+//; $line =~ s/\s+$//;
+        next if $line eq '' || $line =~ /^#/;
+        $line =~ s/\s+#.*$//;                      # comment: # at start or after whitespace
+        my $show = length($raw) > 80 ? substr($raw, 0, 80) . "..." : $raw;
+        if ($line !~ $EXTRA_CHARS) {
+            push @rej, { line => $n, text => $show, reason => "forbidden_characters" };
+            next;
+        }
+        if ($line =~ /=/) {
+            my ($k, $v) = split /=/, $line, 2;
+            $k =~ s/\s+$//; $v =~ s/^\s+//;
+            if ($v eq '' || !$ALLOWED_VALUED{$k}) {
+                push @rej, { line => $n, text => $show, reason => "option_not_allowed", option => $k };
+                next;
+            }
+            push @ok, "$k=$v";
+        } else {
+            if (!$ALLOWED_FLAG{$line}) {
+                push @rej, { line => $n, text => $show, reason => "option_not_allowed", option => $line };
+                next;
+            }
+            push @ok, $line;
+        }
+    }
+    return (\@ok, \@rej);
 }
 
+# --- Structured configuration -> validated dnsmasq lines ------------------------
+# Returns { lines => [...], hosts => [...], errors => [...], rejected => [...] }
+# errors: [{field=>"DHCP.range_start", reason=>"invalid_ip", value=>...}]
+sub build {
+    my ($c) = @_;
+    my (@l, @h, @err, $rej);
+    my $e = sub { push @err, { field => $_[0], reason => $_[1], (defined $_[2] ? (value => "$_[2]") : ()) } };
+    $c = {} unless ref $c eq 'HASH';
+    my $dns  = ref $c->{DNS}  eq 'HASH' ? $c->{DNS}  : {};
+    my $dhcp = ref $c->{DHCP} eq 'HASH' ? $c->{DHCP} : {};
+
+    # DNS flags
+    my %flag = (no_hosts => 'no-hosts', no_resolv => 'no-resolv', no_poll => 'no-poll',
+                bogus_priv => 'bogus-priv', domain_needed => 'domain-needed',
+                expand_hosts => 'expand-hosts', log_queries => 'log-queries', log_dhcp => 'log-dhcp');
+    for my $k (sort keys %flag) {
+        push @l, $flag{$k} if $dns->{$k} && $dns->{$k} ne 'false';
+    }
+    push @l, 'log-dhcp' if $dhcp->{log} && $dhcp->{log} ne 'false' && !grep { $_ eq 'log-dhcp' } @l;
+
+    my $domain = defined $dns->{domain} ? $dns->{domain} : '';
+    if ($domain ne '') {
+        if ($domain =~ $HOSTNAME_RE) {
+            push @l, "domain=$domain";
+            push @l, "local=/$domain/" if $dns->{local_domain} && $dns->{local_domain} ne 'false';
+        } else { $e->("DNS.domain", "invalid_hostname", $domain); }
+    }
+    my $upstream = ref $dns->{upstream} eq 'ARRAY' ? $dns->{upstream} : [];
+    my $i = 0;
+    for my $s (@$upstream) {
+        $i++;
+        next unless defined $s && $s ne '';
+        if (is_ip($s, 1)) { push @l, "server=$s"; } else { $e->("DNS.upstream[$i]", "invalid_ip", $s); }
+    }
+    my $ifs = ref $dns->{interfaces} eq 'ARRAY' ? $dns->{interfaces} : [];
+    for my $s (@$ifs) {
+        next unless defined $s && $s ne '';
+        if ($s =~ $IFACE_RE) { push @l, "interface=$s"; } else { $e->("DNS.interfaces", "invalid_interface", $s); }
+    }
+    if (defined $dns->{cache_size} && $dns->{cache_size} ne '') {
+        if ($dns->{cache_size} =~ /^[0-9]{1,5}$/) { push @l, "cache-size=$dns->{cache_size}"; }
+        else { $e->("DNS.cache_size", "invalid_number", $dns->{cache_size}); }
+    }
+
+    # DHCP
+    if ($dhcp->{enabled} && $dhcp->{enabled} ne 'false') {
+        my ($rs, $re, $lt) = map { defined $dhcp->{$_} ? $dhcp->{$_} : '' } qw(range_start range_end lease_time);
+        $lt = '12h' if $lt eq '';
+        $e->("DHCP.range_start", "invalid_ip", $rs) unless is_ip($rs, 0);
+        $e->("DHCP.range_end",   "invalid_ip", $re) unless is_ip($re, 0);
+        $e->("DHCP.lease_time",  "invalid_time", $lt) unless $lt =~ $TIME_RE;
+        push @l, "dhcp-range=$rs,$re,$lt" if is_ip($rs, 0) && is_ip($re, 0) && $lt =~ $TIME_RE;
+        push @l, "dhcp-authoritative" if $dhcp->{authoritative} && $dhcp->{authoritative} ne 'false';
+        if (defined $dhcp->{router} && $dhcp->{router} ne '') {
+            if (is_ip($dhcp->{router}, 0)) { push @l, "dhcp-option=option:router,$dhcp->{router}"; }
+            else { $e->("DHCP.router", "invalid_ip", $dhcp->{router}); }
+        }
+        for my $pair (['dns_servers', 'dns-server'], ['ntp_servers', 'ntp-server']) {
+            my $list = ref $dhcp->{$pair->[0]} eq 'ARRAY' ? $dhcp->{$pair->[0]} : [];
+            my @ips;
+            for my $ip (@$list) {
+                next unless defined $ip && $ip ne '';
+                if (is_ip($ip, 0)) { push @ips, $ip; } else { $e->("DHCP.$pair->[0]", "invalid_ip", $ip); }
+            }
+            push @l, "dhcp-option=option:$pair->[1]," . join(',', @ips) if @ips;
+        }
+        my $static = ref $dhcp->{static} eq 'ARRAY' ? $dhcp->{static} : [];
+        my $n = 0;
+        for my $s (@$static) {
+            $n++;
+            next unless ref $s eq 'HASH';
+            my ($mac, $ip, $name, $t) = map { defined $s->{$_} ? $s->{$_} : '' } qw(mac ip name lease_time);
+            if ($mac !~ $MAC_RE) { $e->("DHCP.static[$n].mac", "invalid_mac", $mac); next; }
+            my @f = ($mac);
+            if ($ip ne '')   { is_ip($ip, 0) ? push(@f, $ip)   : $e->("DHCP.static[$n].ip", "invalid_ip", $ip); }
+            if ($name ne '') { $name =~ $LABEL_RE ? push(@f, $name) : $e->("DHCP.static[$n].name", "invalid_hostname", $name); }
+            if ($t ne '')    { $t =~ $TIME_RE ? push(@f, $t) : $e->("DHCP.static[$n].lease_time", "invalid_time", $t); }
+            push @l, "dhcp-host=" . join(',', @f);
+        }
+    }
+
+    # Static DNS entries (hosts)
+    my $hosts = ref $c->{HOSTS} eq 'ARRAY' ? $c->{HOSTS} : [];
+    my $n = 0;
+    for my $row (@$hosts) {
+        $n++;
+        next unless ref $row eq 'HASH';
+        my $ip = defined $row->{ip} ? $row->{ip} : '';
+        my $names = defined $row->{names} ? $row->{names} : '';
+        next if $ip eq '' && $names eq '';
+        if (!is_ip($ip, 1)) { $e->("HOSTS[$n].ip", "invalid_ip", $ip); next; }
+        my @names = grep { $_ ne '' } split /[\s,]+/, $names;
+        if (!@names) { $e->("HOSTS[$n].names", "invalid_hostname", $names); next; }
+        my @bad = grep { $_ !~ $HOSTNAME_RE } @names;
+        if (@bad) { $e->("HOSTS[$n].names", "invalid_hostname", $bad[0]); next; }
+        push @h, join(' ', $ip, @names);
+    }
+
+    # Free text (advanced): whitelist, rejected lines are reported but not fatal
+    my ($extra, $rejected) = filter_extra($c->{EXTRA});
+    push @l, @$extra;
+
+    return { lines => \@l, hosts => \@h, errors => \@err, rejected => $rejected };
+}
+
+sub render_conf {
+    my ($b) = @_;
+    return join("\n",
+        "# Written by the LoxBerry DNSmasq plugin helper. Do not edit: changes are overwritten.",
+        "dhcp-leasefile=$P{leasefile}",
+        "addn-hosts=$P{hostsfile}",
+        @{ $b->{lines} }) . "\n";
+}
+
+# --- System helpers (root) -------------------------------------------------------
 # Reads a file as the unprivileged plugin user (never as root: no symlink tricks).
-read_as_lbuser() {
-    runuser -u "$LBUSER" -- cat -- "$1" 2>/dev/null
+sub read_as_lbuser {
+    my ($file) = @_;
+    my $pid = open(my $fh, '-|');
+    return undef unless defined $pid;
+    if ($pid == 0) {
+        open(STDERR, '>', '/dev/null');
+        exec('/sbin/runuser', '-u', $LBUSER, '--', '/bin/cat', '--', $file) or exit 127;
+    }
+    local $/;
+    my $data = <$fh>;
+    close $fh;
+    return undef if $? != 0;
+    return undef if defined $data && length($data) > 262144;
+    return $data;
 }
 
-plugin_enabled() {
-    read_as_lbuser "$SRC_PLUGIN" | grep -Eiq '^[[:space:]]*DNSMASQ_USE[[:space:]]*=[[:space:]]*"?on"?[[:space:]]*$'
+sub write_atomic {
+    my ($path, $content, $mode) = @_;
+    my ($dir, $name) = $path =~ m{^(.*)/([^/]+)$};
+    my $tmp = "$dir/.$name.$$";                       # dot-files are ignored by dnsmasq
+    open(my $o, '>', $tmp) or return 0;
+    print $o $content;
+    close($o) or return 0;
+    chmod $mode, $tmp;
+    return rename($tmp, $path);
 }
 
-# Renders the root-owned dnsmasq configuration from the checked lines in $1.
-render_conf() {
-    printf '# Written by the LoxBerry DNSmasq plugin helper. Do not edit: changes are overwritten.\n'
-    printf '# Source: %s (checked against a whitelist)\n' "$SRC_DNSMASQ"
-    printf 'dhcp-leasefile=%s\n' "$LEASEFILE"
-    printf 'addn-hosts=%s\n' "$HOSTSFILE"
-    printf '%s\n' "$1"
+sub slurp { my ($f) = @_; open(my $i, '<', $f) or return undef; local $/; my $d = <$i>; close $i; return $d; }
+
+sub mkdir_root {
+    my ($d) = @_;
+    unless (-d $d) { mkdir($d, 0755) or return 0; }
+    chown(0, 0, $d); chmod(0755, $d);
+    return 1;
 }
+
+sub run_cmd {                                          # list form, no shell; returns exit code
+    my $rc = system(@_);
+    return $rc == -1 ? 127 : ($rc >> 8);
+}
+sub capture {
+    my $pid = open(my $fh, '-|');
+    return (127, "") unless defined $pid;
+    if ($pid == 0) { open(STDERR, '>&', \*STDOUT); exec(@_) or exit 127; }
+    local $/; my $o = <$fh>; close $fh;
+    return ($? >> 8, defined $o ? $o : "");
+}
+
+sub restart_dnsmasq { return run_cmd('systemctl', 'restart', 'dnsmasq') == 0 || run_cmd('service', 'dnsmasq', 'restart') == 0; }
+sub stop_dnsmasq    { return run_cmd('systemctl', 'stop', 'dnsmasq') == 0 || run_cmd('service', 'dnsmasq', 'stop') == 0; }
 
 # dnsmasq must read /etc/dnsmasq.d/*.conf. Debian ships that, but make sure.
-ensure_conf_dir() {
-    grep -Eqs '^[[:space:]]*conf-dir[[:space:]]*=' /etc/dnsmasq.conf && return 0
-    grep -Eqs '^[[:space:]]*CONFIG_DIR=' /etc/default/dnsmasq && return 0
-    say "Enabling /etc/dnsmasq.d in /etc/dnsmasq.conf"
-    {
-        printf '\n# LoxBerry-Plugin DNSmasq: read the plugin configuration\n'
-        printf 'conf-dir=/etc/dnsmasq.d/,*.conf\n'
-    } >> /etc/dnsmasq.conf
+sub ensure_conf_dir {
+    my $m = slurp($P{maincfg}); $m = '' unless defined $m;
+    my $d = slurp($P{defaults}); $d = '' unless defined $d;
+    return 0 if $m =~ /^\s*conf-dir\s*=/m || $d =~ /^\s*CONFIG_DIR=/m;
+    open(my $o, '>>', $P{maincfg}) or return 0;
+    print $o "\n# LoxBerry-Plugin DNSmasq: read the plugin configuration\nconf-dir=/etc/dnsmasq.d/,*.conf\n";
+    close $o;
+    return 1;
 }
 
-# Earlier plugin versions patched /etc/init.d/dnsmasq (--conf-file=<plugin dir>).
-legacy_cleanup() {
-    if [ -f "$INITSCRIPT" ] && grep -q '^#### Start LoxBerry-Plugin DNSmasq' "$INITSCRIPT"; then
-        say "Removing old plugin modification from $INITSCRIPT"
-        sed -i '/^#### Start LoxBerry-Plugin DNSmasq/,/^#### End LoxBerry-Plugin DNSmasq/d' "$INITSCRIPT"
-    fi
+# Plugin versions before 2026 patched /etc/init.d/dnsmasq (--conf-file=<plugin dir>).
+sub legacy_cleanup {
+    my $s = slurp($P{initsrv});
+    return 0 unless defined $s;
+    my $orig = $s;
+    $s =~ s/^#### Start LoxBerry-Plugin DNSmasq.*?^#### End LoxBerry-Plugin DNSmasq[^\n]*\n?//msg;
+    $s =~ s/--local-service//g;         # keep serving other subnets, as earlier plugin versions did
+    return 0 if $s eq $orig;
+    write_atomic($P{initsrv}, $s, 0755);
+    return 1;
 }
 
-restart_dnsmasq() { systemctl restart dnsmasq || service dnsmasq restart; }
-stop_dnsmasq()    { systemctl stop dnsmasq || service dnsmasq stop; }
-
-cmd_stop() {
-    rm -f "$CONFFILE" "$HOSTSFILE"
-    if [ -f "$W4LCONF" ]; then
-        say "Weather4Lox uses dnsmasq, restarting without plugin configuration"
-        restart_dnsmasq
-    else
-        stop_dnsmasq
-    fi
+sub plugin_enabled {
+    my ($cfgfile) = @_;
+    my $j = read_as_lbuser($cfgfile) or return 0;
+    my $c = eval { JSON::PP->new->decode($j) } or return 0;
+    return (ref $c eq 'HASH' && ref $c->{MAIN} eq 'HASH' && $c->{MAIN}{enabled} && $c->{MAIN}{enabled} ne 'false') ? 1 : 0;
 }
 
-check_other_dhcp() {
-    command -v nmap >/dev/null 2>&1 || return 0
-    local out
-    out=$(timeout 30 nmap --script broadcast-dhcp-discover 2>&1 | grep '|' | grep -v 'WARNING: No')
-    if grep -q 'Server Identifier' <<< "$out"; then
-        warn "Other DHCP server detected! dnsmasq will be started but you should check this!"
-        echo "$out"
-    fi
+sub load_config {
+    my ($cfgfile) = @_;
+    my $j = read_as_lbuser($cfgfile);
+    return (undef, "config_unreadable") unless defined $j;
+    my $c = eval { JSON::PP->new->decode($j) };
+    return (undef, "config_invalid_json") unless ref $c eq 'HASH';
+    return ($c, undef);
 }
 
-cmd_apply() {
-    local cfg hosts
-    umask 022
-    legacy_cleanup
-    # remove the --local-service switch (DNS for other subnets), as earlier versions did
-    [ -f "$INITSCRIPT" ] && sed -i 's/--local-service//g' "$INITSCRIPT"
+# --- Commands -----------------------------------------------------------------------
+sub cmd_apply {
+    my ($cfgfile, $dry) = @_;
+    my %r = (ok => 0, errors => [], rejected => [], messages => []);
+    my ($c, $err) = load_config($cfgfile);
+    if (!$c) { push @{$r{errors}}, { field => "config", reason => $err }; return \%r; }
+    my $b = build($c);
+    $r{errors}   = $b->{errors};
+    $r{rejected} = $b->{rejected};
+    return \%r if @{ $b->{errors} };
+    if (!@{ $b->{lines} }) { push @{$r{errors}}, { field => "config", reason => "empty_configuration" }; return \%r; }
+    if ($dry) { $r{ok} = 1; push @{$r{messages}}, "check_ok"; return \%r; }
 
-    cfg=$(read_as_lbuser "$SRC_DNSMASQ" | filter_cfg) || true
-    hosts=$(read_as_lbuser "$SRC_HOSTS" | filter_hosts) || true
-    if [ -z "$cfg" ]; then
-        fail "No usable dnsmasq configuration in $SRC_DNSMASQ"
-        return 1
-    fi
+    umask 022;
+    legacy_cleanup();
+    for my $d ($P{confdir}, $P{hostsdir}, $P{statedir}) {
+        mkdir_root($d) or do { push @{$r{errors}}, { field => "system", reason => "mkdir_failed", value => $d }; return \%r; };
+    }
+    ensure_conf_dir();
 
-    install -d -o root -g root -m 0755 "$CONFDIR" "$HOSTSDIR" "$STATEDIR" || return 1
-    ensure_conf_dir
+    stop_dnsmasq();
+    if (@{ $b->{lines} } && grep { /^dhcp-range=/ } @{ $b->{lines} } and run_cmd('which', 'nmap') == 0) {
+        my ($rc, $out) = capture('timeout', '30', 'nmap', '--script', 'broadcast-dhcp-discover');
+        push @{$r{messages}}, "other_dhcp_server" if $out =~ /Server Identifier/;
+    }
 
-    stop_dnsmasq >/dev/null 2>&1
-    check_other_dhcp
-
-    # keep the previous version to roll back if dnsmasq refuses the new one
-    local oldconf oldhosts
-    oldconf=$(cat "$CONFFILE" 2>/dev/null; echo x)
-    oldhosts=$(cat "$HOSTSFILE" 2>/dev/null; echo x)
-    # Dot-files are ignored by dnsmasq, so a half-written file is never read.
-    local tmpc tmph
-    tmpc=$(mktemp "$CONFDIR/.loxberry-dnsmasq.XXXXXX") || return 1
-    tmph=$(mktemp "$HOSTSDIR/.hosts.XXXXXX") || { rm -f "$tmpc"; return 1; }
-    render_conf "$cfg" > "$tmpc"
-    printf '%s\n' "$hosts" > "$tmph"
-    chmod 0644 "$tmpc" "$tmph"
-    mv -f "$tmpc" "$CONFFILE"
-    mv -f "$tmph" "$HOSTSFILE"
-
-    if ! dnsmasq --test; then
-        fail "dnsmasq rejected the new configuration, restoring the previous one"
-        printf '%s' "${oldconf%x}" > "$CONFFILE"
-        printf '%s' "${oldhosts%x}" > "$HOSTSFILE"
-        [ -s "$CONFFILE" ] || rm -f "$CONFFILE"
-        restart_dnsmasq >/dev/null 2>&1
-        return 1
-    fi
-    if restart_dnsmasq; then
-        say "dnsmasq restarted with the plugin configuration"
-    else
-        fail "dnsmasq cannot be started"
-        return 1
-    fi
+    my $oldconf  = slurp($P{conffile});
+    my $oldhosts = slurp($P{hostsfile});
+    my $hostscontent = join("\n", @{ $b->{hosts} }) . (@{ $b->{hosts} } ? "\n" : "");
+    if (!write_atomic($P{hostsfile}, $hostscontent, 0644) || !write_atomic($P{conffile}, render_conf($b), 0644)) {
+        push @{$r{errors}}, { field => "system", reason => "write_failed" };
+        return \%r;
+    }
+    my ($rc, $out) = capture('dnsmasq', '--test');
+    if ($rc != 0) {
+        $out =~ s/\s+$//;
+        push @{$r{errors}}, { field => "dnsmasq", reason => "dnsmasq_test_failed", value => $out };
+        if (defined $oldconf) { write_atomic($P{conffile}, $oldconf, 0644); } else { unlink $P{conffile}; }
+        if (defined $oldhosts) { write_atomic($P{hostsfile}, $oldhosts, 0644); }
+        push @{$r{messages}}, "previous_restored";
+        restart_dnsmasq();
+        return \%r;
+    }
+    if (restart_dnsmasq()) { $r{ok} = 1; push @{$r{messages}}, "restarted"; }
+    else { push @{$r{errors}}, { field => "dnsmasq", reason => "start_failed" }; }
+    return \%r;
 }
 
-cmd_remove() {
-    legacy_cleanup
-    cmd_stop
-    rm -f "$LEASEFILE"
-    rmdir "$HOSTSDIR" "$STATEDIR" 2>/dev/null
-    return 0
+sub cmd_stop {
+    my %r = (ok => 1, errors => [], rejected => [], messages => []);
+    unlink $P{conffile}, $P{hostsfile};
+    if (-f $P{w4lconf}) {
+        push @{$r{messages}}, "weather4lox_restart";
+        restart_dnsmasq();
+    } else {
+        stop_dnsmasq();
+        push @{$r{messages}}, "stopped";
+    }
+    return \%r;
 }
 
-usage() {
-    echo "Usage: $0 apply|boot|stop|remove|legacy - see header of this script" >&2
-    exit 64
+sub cmd_remove {
+    legacy_cleanup();
+    my $r = cmd_stop();
+    unlink $P{leasefile}, $P{status};
+    rmdir $P{hostsdir}; rmdir $P{statedir};
+    return $r;
 }
 
-main() {
-    [ $# -eq 1 ] || usage
-    case "$1" in
-        apply|boot|stop|remove|legacy) ;;
-        *) usage ;;
-    esac
-    [ "$(id -u)" -eq 0 ] || { echo "Must be run as root (via sudo)" >&2; exit 77; }
+sub usage { print STDERR "Usage: $0 check|apply|boot|stop|remove|legacy - see header of this script\n"; exit 64; }
+
+sub main {
+    usage() unless @_ == 1 && $_[0] =~ /^(?:check|apply|boot|stop|remove|legacy)$/;
+    my $cmd = $_[0];
+    if ($> != 0) { print STDERR "Must be run as root (via sudo)\n"; exit 77; }
 
     # Fixed environment; nothing is inherited from the caller.
-    export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-    export LC_ALL=C
-    unset BASH_ENV ENV IFS
+    %ENV = (PATH => "/usr/sbin:/usr/bin:/sbin:/bin", LC_ALL => "C");
+    use Cwd ();
+    my $self = Cwd::abs_path($0);
+    (my $lbhome = $self) =~ s{/sbin/plugins/[^/]+/[^/]+$}{};
+    my $cfgfile = "$lbhome/config/plugins/$PLUGIN/pluginconfig.json";
 
-    case "$1" in
-        apply)  cmd_apply ;;
-        boot)   if plugin_enabled; then cmd_apply; else cmd_stop; fi ;;
-        stop)   cmd_stop ;;
-        remove) cmd_remove ;;
-        legacy) legacy_cleanup ;;
-    esac
+    my $r;
+    if    ($cmd eq 'check')  { $r = cmd_apply($cfgfile, 1); }
+    elsif ($cmd eq 'apply')  { $r = cmd_apply($cfgfile, 0); }
+    elsif ($cmd eq 'boot')   { $r = plugin_enabled($cfgfile) ? cmd_apply($cfgfile, 0) : cmd_stop(); }
+    elsif ($cmd eq 'stop')   { $r = cmd_stop(); }
+    elsif ($cmd eq 'remove') { $r = cmd_remove(); }
+    else                     { legacy_cleanup(); $r = { ok => 1, errors => [], rejected => [], messages => ["legacy_done"] }; }
+
+    $r->{time} = time();
+    $r->{command} = $cmd;
+    my $json = JSON::PP->new->canonical->encode($r);
+    if ($cmd ne 'remove' && -d $P{statedir}) { write_atomic($P{status}, "$json\n", 0644); }
+    print "$json\n";
+    exit($r->{ok} ? 0 : 1);
 }
 
-# Allow tests to source this file and call the pure functions.
-if [ "${BASH_SOURCE[0]}" = "$0" ]; then
-    main "$@"
-fi
+# Allow tests to load this file (do/require) and call the pure functions.
+main(@ARGV) unless caller;
+1;
