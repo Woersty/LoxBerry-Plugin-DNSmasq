@@ -40,7 +40,8 @@ my $logfile 					= "DNSmasq.log";
 my $pluginconfigfile 			= $lbpconfigdir."/DNSmasq.cfg";
 my $dnsmasqconfigfile			= $lbpconfigdir."/DNSmasq_dnsmasq.cfg";
 my $dnsmasqhostsfile 			= $lbpconfigdir."/DNSmasq_hosts.cfg";
-my $dnsmasqleasefile 			= $lbpconfigdir."/DNSmasq_leases.cfg";
+# written by dnsmasq (root) into a root-owned folder, see sbin/dnsmasq-root
+my $dnsmasqleasefile 			= "/var/lib/dnsmasq-loxberry/dnsmasq.leases";
 my $tmp_cfg          			= $lbpconfigdir."/DNSmasq_dnsmasq.tmp";
 my $tmp_hosts        			= $lbpconfigdir."/DNSmasq_hosts.tmp";
 
@@ -483,7 +484,7 @@ if ($do eq "check_config")
    
            # create a connecting socket
            my $socket = new IO::Socket::INET (
-           PeerHost => '0.0.0.0',
+           PeerHost => '127.0.0.1',
            PeerPort => "$CONTROL_PORT",
            Proto => 'tcp',
            );
@@ -580,7 +581,7 @@ if ($do eq "check_config")
      $| = 1;
      # create a connecting socket
      my $socket = new IO::Socket::INET (
-     PeerHost => '0.0.0.0',
+     PeerHost => '127.0.0.1',
      PeerPort => "$CONTROL_PORT",
      Proto => 'tcp',
      );

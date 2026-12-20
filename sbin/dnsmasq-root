@@ -1,0 +1,291 @@
+#!/bin/bash
+# dnsmasq-root - the ONLY program the DNSmasq plugin may run as root via sudo.
+#
+# Installed by postroot.sh to <LBHOMEDIR>/sbin/plugins/dnsmasq/dnsmasq-root
+# (owner root:root, mode 0755, in a root-owned directory) and referenced by
+# name from the plugin's sudoers file. It must never be run from a location
+# that the "loxberry" user can write to.
+#
+# Why: dnsmasq runs as root. If it read the configuration directly from the
+# plugin's config folder (writable by "loxberry"), "loxberry" could put options
+# like dhcp-script= or conf-file= in there and run code as root.
+# So this helper reads the plugin configuration (as user "loxberry", so that
+# symlinks cannot be used to read other files), checks every line against a
+# whitelist of harmless options, writes the checked result into root-owned
+# files and (re)starts dnsmasq. Everything else is dropped with a warning.
+#
+# Usage: dnsmasq-root <command>
+#   apply    check + install the plugin configuration and restart dnsmasq
+#   boot     like apply if the plugin is enabled (DNSMASQ_USE=on), else stop
+#   stop     remove the plugin configuration and stop dnsmasq
+#   remove   like stop, plus remove all files of this helper (uninstall)
+#   legacy   remove the old /etc/init.d/dnsmasq modification of earlier versions
+#
+# The helper accepts no paths, no options and no shell fragments from the caller.
+# Exit codes: 64 usage, 77 not root, 1 error (old configuration is restored).
+
+PLUGIN="dnsmasq"
+LBUSER="loxberry"
+
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+LBHOME=${SELF%/sbin/plugins/*}
+PLUGIN_CFGDIR="$LBHOME/config/plugins/$PLUGIN"
+SRC_DNSMASQ="$PLUGIN_CFGDIR/DNSmasq_dnsmasq.cfg"
+SRC_HOSTS="$PLUGIN_CFGDIR/DNSmasq_hosts.cfg"
+SRC_PLUGIN="$PLUGIN_CFGDIR/DNSmasq.cfg"
+
+CONFDIR="/etc/dnsmasq.d"
+CONFFILE="$CONFDIR/loxberry-dnsmasq.conf"      # *.conf: read via conf-dir
+HOSTSDIR="/etc/dnsmasq-loxberry"               # NOT in conf-dir (a hosts file is no config file)
+HOSTSFILE="$HOSTSDIR/hosts"
+STATEDIR="/var/lib/dnsmasq-loxberry"
+LEASEFILE="$STATEDIR/dnsmasq.leases"
+W4LCONF="$CONFDIR/weather4lox.conf"            # Weather4Lox cloud emulator, shares dnsmasq
+INITSCRIPT="/etc/init.d/dnsmasq"
+
+# --- Whitelist ----------------------------------------------------------------
+# Options without a value:
+ALLOWED_FLAGS=" no-hosts no-resolv no-poll bogus-priv domain-needed expand-hosts \
+filterwin2k strict-order no-negcache bind-interfaces bind-dynamic localise-queries \
+dhcp-authoritative dhcp-rapid-commit dhcp-fqdn dhcp-generate-names log-queries log-dhcp \
+quiet-dhcp quiet-dhcp6 quiet-ra stop-dns-rebind rebind-localhost-ok localmx selfmx \
+local-service all-servers "
+# Options with a value:
+ALLOWED_VALUED=" domain server rev-server local address interface except-interface \
+listen-address no-dhcp-interface dhcp-range dhcp-option dhcp-option-force dhcp-host \
+dhcp-ignore dhcp-ignore-names dhcp-vendorclass dhcp-userclass dhcp-mac dhcp-match \
+dhcp-name-match dhcp-boot dhcp-lease-max dhcp-broadcast local-ttl neg-ttl max-ttl \
+max-cache-ttl min-cache-ttl cache-size dns-forward-max host-record cname srv-host \
+txt-record mx-host mx-target ptr-record bogus-nxdomain ignore-address alias port "
+# NOT allowed (examples): dhcp-script, dhcp-luascript, conf-file, conf-dir, user,
+# group, pid-file, log-facility, dhcp-leasefile, addn-hosts, hostsdir, resolv-file,
+# dhcp-hostsfile, dhcp-optsfile, enable-tftp, tftp-root, read-ethers, ...
+# (the helper sets dhcp-leasefile and addn-hosts itself, to root-owned locations)
+
+CHAR_RE='^[A-Za-z0-9_.:,/=@*+!~# -]+$'
+IPV4_RE='^(([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.){3}([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])$'
+HOST_RE='^(([a-zA-Z0-9]|[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9])\.)*([A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9-]*[A-Za-z0-9])$'
+
+say()  { echo "$*"; }
+warn() { echo "WARNING: $*" >&2; }
+fail() { echo "ERROR: $*" >&2; }
+
+# Reads a dnsmasq config from stdin; prints the accepted lines (normalized to
+# "key" or "key=value", comments removed) to stdout, rejected lines as warnings
+# to stderr. Exit code 0 always; the number of rejected lines is in $REJECTED
+# only when the function is not run in a pipe, so callers use the stderr text.
+filter_cfg() {
+    local line key val n=0 rejected=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        line=${line%$'\r'}
+        line=${line//$'\t'/ }
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        case $line in ''|'#'*) continue ;; esac
+        # A comment starts with # at the beginning or after whitespace.
+        if [[ $line =~ ^([^#]*[^#[:space:]])[[:space:]]+#.*$ ]]; then
+            line=${BASH_REMATCH[1]}
+        fi
+        if ! [[ $line =~ $CHAR_RE ]]; then
+            warn "config line $n rejected (forbidden characters)"
+            continue
+        fi
+        if [[ $line == *=* ]]; then
+            key=${line%%=*}
+            val=${line#*=}
+            key="${key%"${key##*[![:space:]]}"}"
+            val="${val#"${val%%[![:space:]]*}"}"
+            if [ -z "$val" ] || [[ $ALLOWED_VALUED != *" $key "* ]]; then
+                warn "config line $n rejected (option '$key' is not allowed)"
+                continue
+            fi
+            printf '%s=%s\n' "$key" "$val"
+        else
+            key=$line
+            if [[ $ALLOWED_FLAGS != *" $key "* ]]; then
+                warn "config line $n rejected (option '$key' is not allowed)"
+                continue
+            fi
+            printf '%s\n' "$key"
+        fi
+    done
+}
+
+# Reads a hosts file from stdin; prints "IPv4 name [name ...]" lines.
+filter_hosts() {
+    local line n=0 ip name ok
+    local -a fields
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        line=${line%$'\r'}
+        line=${line//$'\t'/ }
+        line=${line%%#*}
+        read -r -a fields <<< "$line"
+        [ ${#fields[@]} -gt 0 ] || continue
+        ip=${fields[0]}
+        if ! [[ $ip =~ $IPV4_RE ]]; then
+            warn "hosts line $n rejected (invalid IPv4 address)"
+            continue
+        fi
+        ok=1
+        for name in "${fields[@]:1}"; do
+            [[ $name =~ $HOST_RE ]] || ok=0
+        done
+        if [ $ok -ne 1 ]; then
+            warn "hosts line $n rejected (invalid host name)"
+            continue
+        fi
+        echo "${fields[*]}"
+    done
+}
+
+# Reads a file as the unprivileged plugin user (never as root: no symlink tricks).
+read_as_lbuser() {
+    runuser -u "$LBUSER" -- cat -- "$1" 2>/dev/null
+}
+
+plugin_enabled() {
+    read_as_lbuser "$SRC_PLUGIN" | grep -Eiq '^[[:space:]]*DNSMASQ_USE[[:space:]]*=[[:space:]]*"?on"?[[:space:]]*$'
+}
+
+# Renders the root-owned dnsmasq configuration from the checked lines in $1.
+render_conf() {
+    printf '# Written by the LoxBerry DNSmasq plugin helper. Do not edit: changes are overwritten.\n'
+    printf '# Source: %s (checked against a whitelist)\n' "$SRC_DNSMASQ"
+    printf 'dhcp-leasefile=%s\n' "$LEASEFILE"
+    printf 'addn-hosts=%s\n' "$HOSTSFILE"
+    printf '%s\n' "$1"
+}
+
+# dnsmasq must read /etc/dnsmasq.d/*.conf. Debian ships that, but make sure.
+ensure_conf_dir() {
+    grep -Eqs '^[[:space:]]*conf-dir[[:space:]]*=' /etc/dnsmasq.conf && return 0
+    grep -Eqs '^[[:space:]]*CONFIG_DIR=' /etc/default/dnsmasq && return 0
+    say "Enabling /etc/dnsmasq.d in /etc/dnsmasq.conf"
+    {
+        printf '\n# LoxBerry-Plugin DNSmasq: read the plugin configuration\n'
+        printf 'conf-dir=/etc/dnsmasq.d/,*.conf\n'
+    } >> /etc/dnsmasq.conf
+}
+
+# Earlier plugin versions patched /etc/init.d/dnsmasq (--conf-file=<plugin dir>).
+legacy_cleanup() {
+    if [ -f "$INITSCRIPT" ] && grep -q '^#### Start LoxBerry-Plugin DNSmasq' "$INITSCRIPT"; then
+        say "Removing old plugin modification from $INITSCRIPT"
+        sed -i '/^#### Start LoxBerry-Plugin DNSmasq/,/^#### End LoxBerry-Plugin DNSmasq/d' "$INITSCRIPT"
+    fi
+}
+
+restart_dnsmasq() { systemctl restart dnsmasq || service dnsmasq restart; }
+stop_dnsmasq()    { systemctl stop dnsmasq || service dnsmasq stop; }
+
+cmd_stop() {
+    rm -f "$CONFFILE" "$HOSTSFILE"
+    if [ -f "$W4LCONF" ]; then
+        say "Weather4Lox uses dnsmasq, restarting without plugin configuration"
+        restart_dnsmasq
+    else
+        stop_dnsmasq
+    fi
+}
+
+check_other_dhcp() {
+    command -v nmap >/dev/null 2>&1 || return 0
+    local out
+    out=$(timeout 30 nmap --script broadcast-dhcp-discover 2>&1 | grep '|' | grep -v 'WARNING: No')
+    if grep -q 'Server Identifier' <<< "$out"; then
+        warn "Other DHCP server detected! dnsmasq will be started but you should check this!"
+        echo "$out"
+    fi
+}
+
+cmd_apply() {
+    local cfg hosts
+    umask 022
+    legacy_cleanup
+    # remove the --local-service switch (DNS for other subnets), as earlier versions did
+    [ -f "$INITSCRIPT" ] && sed -i 's/--local-service//g' "$INITSCRIPT"
+
+    cfg=$(read_as_lbuser "$SRC_DNSMASQ" | filter_cfg) || true
+    hosts=$(read_as_lbuser "$SRC_HOSTS" | filter_hosts) || true
+    if [ -z "$cfg" ]; then
+        fail "No usable dnsmasq configuration in $SRC_DNSMASQ"
+        return 1
+    fi
+
+    install -d -o root -g root -m 0755 "$CONFDIR" "$HOSTSDIR" "$STATEDIR" || return 1
+    ensure_conf_dir
+
+    stop_dnsmasq >/dev/null 2>&1
+    check_other_dhcp
+
+    # keep the previous version to roll back if dnsmasq refuses the new one
+    local oldconf oldhosts
+    oldconf=$(cat "$CONFFILE" 2>/dev/null; echo x)
+    oldhosts=$(cat "$HOSTSFILE" 2>/dev/null; echo x)
+    # Dot-files are ignored by dnsmasq, so a half-written file is never read.
+    local tmpc tmph
+    tmpc=$(mktemp "$CONFDIR/.loxberry-dnsmasq.XXXXXX") || return 1
+    tmph=$(mktemp "$HOSTSDIR/.hosts.XXXXXX") || { rm -f "$tmpc"; return 1; }
+    render_conf "$cfg" > "$tmpc"
+    printf '%s\n' "$hosts" > "$tmph"
+    chmod 0644 "$tmpc" "$tmph"
+    mv -f "$tmpc" "$CONFFILE"
+    mv -f "$tmph" "$HOSTSFILE"
+
+    if ! dnsmasq --test; then
+        fail "dnsmasq rejected the new configuration, restoring the previous one"
+        printf '%s' "${oldconf%x}" > "$CONFFILE"
+        printf '%s' "${oldhosts%x}" > "$HOSTSFILE"
+        [ -s "$CONFFILE" ] || rm -f "$CONFFILE"
+        restart_dnsmasq >/dev/null 2>&1
+        return 1
+    fi
+    if restart_dnsmasq; then
+        say "dnsmasq restarted with the plugin configuration"
+    else
+        fail "dnsmasq cannot be started"
+        return 1
+    fi
+}
+
+cmd_remove() {
+    legacy_cleanup
+    cmd_stop
+    rm -f "$LEASEFILE"
+    rmdir "$HOSTSDIR" "$STATEDIR" 2>/dev/null
+    return 0
+}
+
+usage() {
+    echo "Usage: $0 apply|boot|stop|remove|legacy - see header of this script" >&2
+    exit 64
+}
+
+main() {
+    [ $# -eq 1 ] || usage
+    case "$1" in
+        apply|boot|stop|remove|legacy) ;;
+        *) usage ;;
+    esac
+    [ "$(id -u)" -eq 0 ] || { echo "Must be run as root (via sudo)" >&2; exit 77; }
+
+    # Fixed environment; nothing is inherited from the caller.
+    export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+    export LC_ALL=C
+    unset BASH_ENV ENV IFS
+
+    case "$1" in
+        apply)  cmd_apply ;;
+        boot)   if plugin_enabled; then cmd_apply; else cmd_stop; fi ;;
+        stop)   cmd_stop ;;
+        remove) cmd_remove ;;
+        legacy) legacy_cleanup ;;
+    esac
+}
+
+# Allow tests to source this file and call the pure functions.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
+fi

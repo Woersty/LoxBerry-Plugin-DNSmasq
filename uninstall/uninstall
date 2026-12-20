@@ -1,12 +1,20 @@
 #!/bin/bash
 
-echo "Stopping DNSmasq Plugin Server Controller"
-CS_PID=`ps -ef|grep "dnsmasq/bin/server_control.pl"|grep -v grep |awk -F" " '{ print $2 }'`                                                                           
-if [ -z "$CS_PID" ]
-then
-	echo "Not running => ok"
-else
-	echo "Process ID $CS_PID found, killing it"
-	kill -9 $CS_PID;
+# Runs as root. Only the root-owned helper is executed; nothing from the
+# loxberry-writable plugin folders.
+HELPER="REPLACELBHOMEDIR/sbin/plugins/dnsmasq/dnsmasq-root"
+
+echo "<INFO> Stopping DNSmasq Plugin Server Controller"
+/usr/bin/pkill -f "dnsmasq/bin/server_control.pl" > /dev/null 2>&1
+
+if [ -x "$HELPER" ]; then
+	echo "<INFO> Removing DNSmasq plugin configuration and old modifications"
+	"$HELPER" remove
 fi
+
+echo "<INFO> Removing root helper"
+rm -f "$HELPER" > /dev/null 2>&1
+rmdir "REPLACELBHOMEDIR/sbin/plugins/dnsmasq" > /dev/null 2>&1
+rmdir "REPLACELBHOMEDIR/sbin/plugins" > /dev/null 2>&1
+
 exit 0

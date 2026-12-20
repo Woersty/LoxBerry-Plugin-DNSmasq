@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash
 ### BEGIN INIT INFO
 # Provides:          DNSmasq
 # Required-Start:    $remote_fs $syslog $network
@@ -9,208 +9,47 @@
 # Description:       This file starts the Loxberry DNSmasq Plugin Config Daemon.
 ### END INIT INFO
 
-PATH="/sbin:/bin:/usr/sbin:/usr/bin:REPLACELBHOMEDIR/bin"
-PATH=$PATH.":REPLACELBHOMEDIR/sbin"
+# Version 2026.12.20
+#
+# LoxBerry starts plugin daemons as root at boot. This script therefore does NOT
+# execute or source anything the "loxberry" user can modify. What needs root
+# (write the dnsmasq configuration, restart dnsmasq) is done by the root-owned
+# helper, which checks the plugin configuration first (see sbin/dnsmasq-root).
+# The control server (a Perl script in the plugin folder) is started as user
+# "loxberry". Messages go to the system log, not to a loxberry-writable file.
 
-. /lib/lsb/init-functions
+export PATH="/sbin:/bin:/usr/sbin:/usr/bin:REPLACELBHOMEDIR/bin:REPLACELBHOMEDIR/sbin"
+HELPER="REPLACELBHOMEDIR/sbin/plugins/dnsmasq/dnsmasq-root"
+SERVER="REPLACELBPHTMLAUTHDIR/bin/server_control.pl"
 
-### END INIT INFO
+log() {
+	echo "$*"
+	[ -x /usr/bin/logger ] && /usr/bin/logger -t "loxberry-plugin-dnsmasq" "$*"
+}
 
-# Version 2018.12.03
-# 03.12.2018 22:58:55
+if [ ! -x "$HELPER" ]; then
+	log "Root helper $HELPER not found. Please reinstall the plugin."
+	exit 0
+fi
 
-logfile="REPLACELBPLOGDIR/DNSmasq.log"
-INPUTFILE="/etc/init.d/dnsmasq"
-UPGRADEINPUTFILE="/etc/init.de/dnsmaq.dpkg-dist"
-BACKUPFILE="REPLACELBPCONFIGDIR/DNSmasq_dnsmasq_init.backup"
-plugdnsmasq="REPLACELBPCONFIGDIR/DNSmasq_dnsmasq.cfg"
-plugleasefile="REPLACELBPCONFIGDIR/DNSmasq_leases.cfg"
-plughostsfile="REPLACELBPCONFIGDIR/DNSmasq_hosts.cfg"
-plugconfigfile="REPLACELBPCONFIGDIR/DNSmasq.cfg"
-flagfile="REPLACELBPCONFIGDIR/modify.me"
-
-if [ -r $UPGRADEINPUTFILE ]
-then
-	echo `date +"%b  %e %H:%M:%S "`"$UPGRADEINPUTFILE found. Replacing $INPUTFILE."   							                                                        2>&1 >>$logfile
-	if [ -r $INPUTFILE ]
-	then
-		echo `date +"%b  %e %H:%M:%S "`"$INPUTFILE found. Checking if backup exists."   						                                                        2>&1 >>$logfile
-		if [ -r REPLACELBPCONFIGDIR/$INPUTFILE.old ]
-		then
-			echo `date +"%b  %e %H:%M:%S "`"REPLACELBPCONFIGDIR/$INPUTFILE.old found. Do not backup $INPUTFILE."                                                        2>&1 >>$logfile
-		else
-			echo `date +"%b  %e %H:%M:%S "`"Backup not found. Copy $INPUTFILE to REPLACELBPCONFIGDIR/$INPUTFILE.old."                                                   2>&1 >>$logfile
-			/bin/cp $INPUTFILE REPLACELBPCONFIGDIR/$INPUTFILE.old                                                     													2>&1 >>$logfile
-		fi
+if [ "$(id -u)" -eq 0 ]; then
+	# Environment of LoxBerry (LBHOMEDIR, LBPLOG, ...) for the control server
+	if [ -r /etc/environment ]; then
+		set -a
+		. /etc/environment
+		set +a
 	fi
-	echo `date +"%b  %e %H:%M:%S "`"Moving $UPGRADEINPUTFILE to $INPUTFILE"												                                                2>&1 >>$logfile
-	/bin/mv $UPGRADEINPUTFILE $INPUTFILE                 																												2>&1 >>$logfile
-	echo `date +"%b  %e %H:%M:%S "`"Reset modification flag $flagfile" 													                                                2>&1 >>$logfile
-	touch $flagfile																																						2>&1 >>$logfile
-fi
+	log "Applying DNSmasq plugin configuration"
+	"$HELPER" boot 2>&1 | /usr/bin/logger -t "loxberry-plugin-dnsmasq"
 
-if [ -r $flagfile ]
-then
-  touch $INPUTFILE
-  touch $plugdnsmasq
-  touch $plugleasefile
-  touch $plughostsfile
-  touch $logfile
-  chown loxberry:loxberry $logfile
-  chmod 666 $logfile
-  chown root:root $plugleasefile
-  chmod 644 $plugleasefile
-  echo `date +"%b  %e %H:%M:%S "`"modify.me found. Installing DNSmasq Plugin."
-  echo `date +"%b  %e %H:%M:%S "`"modify.me found. Installing."                                                                                                         2>&1 >>$logfile
-  grep '#### Start LoxBerry-Plugin DNSmasq' $INPUTFILE >/dev/null
-  if [ $? -eq 0 ]
-  then
-   echo `date +"%b  %e %H:%M:%S "`"Plugin modification already done."                                                                                                   2>&1 >>$logfile
-  else
-   echo `date +"%b  %e %H:%M:%S "`"Copy content of /etc/dnsmasq.conf to $plugdnsmasq (w/o comments)"                                                                    2>&1 >>$logfile
-   egrep -v '^#|^[[:space:]]*$' /etc/dnsmasq.conf >> $plugdnsmasq
-   if [ $? -eq 0 ]
-   then
-    echo `date +"%b  %e %H:%M:%S "`"Content of /etc/dnsmasq.conf copied to $plugdnsmasq "                                                                               2>&1 >>$logfile
-   else
-    echo `date +"%b  %e %H:%M:%S "`"Cannot copy /etc/dnsmasq.conf content to $plugdnsmasq "                                                                             2>&1 >>$logfile
-   fi
-   echo `date +"%b  %e %H:%M:%S "`"Plugin modification not yet done, adapt $INPUTFILE"                                                                                  2>&1 >>$logfile
-   echo `date +"%b  %e %H:%M:%S "`"Backup $INPUTFILE to $BACKUPFILE "                                                                                                   2>&1 >>$logfile
-   cp $INPUTFILE $BACKUPFILE                                                                                                                                            2>&1 >>$logfile
-   echo `date +"%b  %e %H:%M:%S "`"Enable DNS Service for other Subnets than local Subnet, too."                                                                        2>&1 >>$logfile
-   /bin/sed -i 's/--local-service//g' $INPUTFILE
-   LINENUM=$((`grep '### END INIT INFO' $INPUTFILE -n|head -n1|cut -d: -f1` + 2))
-   LINESTR="\n#### Start LoxBerry-Plugin DNSmasq\n if [ -r "$plugdnsmasq" ] \n then \n dnsmasq --test --dhcp-leasefile=$plugleasefile --log-facility=$logfile --addn-hosts=$plughostsfile --conf-file=$plugdnsmasq >>$logfile 2>&1 \n if [ \$? -eq 0 ]\n then \n  echo $plugdnsmasq is VALID and used!! \n   DNSMASQ_OPTS=\"\$DNSMASQ_OPTS --dhcp-leasefile=$plugleasefile --log-facility=$logfile --addn-hosts=$plughostsfile --conf-file=$plugdnsmasq\"\n else \n echo $plugdnsmasq is INVALID and NOT used!! \n  fi \n fi \n#### End LoxBerry-Plugin DNSmasq\n"
-   echo `date +"%b  %e %H:%M:%S "`"Remove older /tmp/LoxBerry_DNSmasq_plugin_tmp file if existent "                                                                     2>&1 >>$logfile
-   rm -f /tmp/LoxBerry_DNSmasq_plugin_tmp                                                                                                                               2>&1 >>$logfile
-   echo `date +"%b  %e %H:%M:%S "`"Adapt $INPUTFILE to use the LoxBerry DNSmasq-Plugin Config "                                                                         2>&1 >>$logfile
-   awk -v "n=$LINENUM" -v "s=$LINESTR" '
-      (NR==n) { n=-1 ; print s >"/tmp/LoxBerry_DNSmasq_plugin_tmp"}
-              { print $0 >>"/tmp/LoxBerry_DNSmasq_plugin_tmp"}
-          END { if (n>0) print s >>"/tmp/LoxBerry_DNSmasq_plugin_tmp"}'  $INPUTFILE
-   cat /tmp/LoxBerry_DNSmasq_plugin_tmp > $INPUTFILE
-   echo `date +"%b  %e %H:%M:%S "`"Remove /tmp/LoxBerry_DNSmasq_plugin_tmp file "                                                                                       2>&1 >>$logfile
-   rm -f /tmp/LoxBerry_DNSmasq_plugin_tmp                                                                                                                               2>&1 >>$logfile
-   echo `date +"%b  %e %H:%M:%S "`"Adapt rights / owner for files in REPLACELBPCONFIGDIR "                                           2>&1 >>$logfile
-   chown loxberry:loxberry REPLACELBPCONFIGDIR/DNSmasq*                                                                               2>&1 >>$logfile
-   chmod 644 REPLACELBPCONFIGDIR/DNSmasq*                                                                                             2>&1 >>$logfile
-   echo `date +"%b  %e %H:%M:%S "`"Adaptation completed"                                                                                                                2>&1 >>$logfile
-  fi
-  echo `date +"%b  %e %H:%M:%S "`"Check, if DNSmasq Control Daemon is running"                                                                                          2>&1 >>$logfile
-  CS_PID=`ps -ef|grep "dnsmasq/bin/server_control.pl"|grep -v grep |awk -F" " '{ print $2 }'`                                                                           2>&1 >>$logfile
-  if [ -z "$CS_PID" ]
-  then
-    echo `date +"%b  %e %H:%M:%S "`"Process not found, try to start DNSmasq Control Daemon"                                                                             2>&1 >>$logfile
-    REPLACELBPHTMLAUTHDIR/bin/server_control.pl                                                                                2>&1 >>$logfile &
-    if [ $? -eq 0 ]
-    then
-      echo `date +"%b  %e %H:%M:%S "`"DNSmasq Control Daemon restart successfully completed."                                                                           2>&1 >>$logfile
-    else
-      echo `date +"%b  %e %H:%M:%S "`"DNSmasq Control Daemon cannot be started. That's bad. Check the logfile!"                                                         2>&1 >>$logfile
-    fi
-  else
-    echo `date +"%b  %e %H:%M:%S "`"Process ID $CS_PID found, no action"                                                                                                2>&1 >>$logfile
-  fi
-  echo `date +"%b  %e %H:%M:%S "`"Try to read DNSmasq Version "                                                                                                         2>&1 >>$logfile
-  /usr/sbin/dnsmasq -v |grep Copy                                                                                                                                       2>&1 >>$logfile
-  if [ $? -eq 0 ]
-  then
-    echo `date +"%b  %e %H:%M:%S "`"DNSmasq Version successfully read"                                                                                                  2>&1 >>$logfile
-    echo `date +"%b  %e %H:%M:%S "`"Removing $flagfile"                                                                                                                 2>&1 >>$logfile
-    rm $flagfile                                                                                                                                                        2>&1 >>$logfile
-    echo -n `date +"%b  %e %H:%M:%S "`"Check config, if DNSmasq is enabled"                                                                                             2>&1 >>$logfile
-    grep "DNSMASQ_USE=on" $plugconfigfile                                                                                                                               2>&1 >>$logfile
-    if [ $? -ne 0 ]
-    then
-      echo `date +"%b  %e %H:%M:%S "`"DNSmasq is not enabled."                                                                                                          2>&1 >>$logfile
-      service dnsmasq stop                                                                                                                                              2>&1 >>$logfile
-      exit 0
-    else
-      echo `date +"%b  %e %H:%M:%S "`"DNSmasq is enabled."                                                                                                              2>&1 >>$logfile
-      echo `date +"%b  %e %H:%M:%S "`"Try to restart DNSmasq"                                                                                                           2>&1 >>$logfile
-      service dnsmasq stop                                                                                                                                              2>&1 >>$logfile
-      echo `date +"%b  %e %H:%M:%S "`"Search for other DHCP Servers "                                                                                                   2>&1 >>$logfile
-      CHK_DHCP=`nmap --script broadcast-dhcp-discover 2>&1 |grep \| |grep -v "WARNING: No"`                                                                             2>&1 >>$logfile
-      echo $CHK_DHCP | tr '|' '\n' |grep "Server Identifier" 2>&1 >/dev/null
-      if [ $? -eq 0 ]
-      then
-        echo `date +"%b  %e %H:%M:%S "`"****************************************************"                                                                           2>&1 >>$logfile
-        echo `date +"%b  %e %H:%M:%S "`"*               ! ! W A R N I N G ! !              *"                                                                           2>&1 >>$logfile
-        echo `date +"%b  %e %H:%M:%S "`"*             Other DHCP Server detected!          *"                                                                           2>&1 >>$logfile
-        echo `date +"%b  %e %H:%M:%S "`"****************************************************"                                                                           2>&1 >>$logfile
-        echo $CHK_DHCP | tr '|' '\n'                                                                                                                                    2>&1 >>$logfile
-        echo `date +"%b  %e %H:%M:%S "`"dnsmasq will be started but you should check this!!"                                                                            2>&1 >>$logfile
-      fi
-      service dnsmasq start                                                                                                                                             2>&1 >>$logfile
-      if [ $? -eq 0 ]
-      then
-        echo `date +"%b  %e %H:%M:%S "`"Restart successful completed."                                                                                                  2>&1 >>$logfile
-        exit 0
-      else
-        echo `date +"%b  %e %H:%M:%S "`"dnsmasq cannot be started. That's bad."                                                                                         2>&1 >>$logfile
-      fi
-    fi
-  else
-    echo `date +"%b  %e %H:%M:%S "`"dnsmasq Version cannot be read. That's bad."                                                                                        2>&1 >>$logfile
-  fi
+	if /usr/bin/pgrep -f "dnsmasq/bin/server_control.pl" >/dev/null 2>&1; then
+		log "DNSmasq Control Daemon is already running"
+	else
+		log "Starting DNSmasq Control Daemon as user loxberry"
+		/sbin/runuser -u loxberry -- /usr/bin/nohup "$SERVER" >/dev/null 2>&1 &
+	fi
 else
-  echo `date +"%b  %e %H:%M:%S "`"modify.me not found. Plugin modification already done. Try to start DNSmasq-Plugin."
-  echo `date +"%b  %e %H:%M:%S "`"Plugin modification already done."                                                                                                    2>&1 >>$logfile
-  echo `date +"%b  %e %H:%M:%S "`"Enable DNS Service for other Subnets than local Subnet, too."                                                                         2>&1 >>$logfile
-  /bin/sed -i 's/--local-service//g' $INPUTFILE
-  echo `date +"%b  %e %H:%M:%S "`"Check, if DNSmasq Control Daemon is running"                                                                                          2>&1 >>$logfile
-  CS_PID=`ps -ef|grep "dnsmasq/bin/server_control.pl"|grep -v grep |awk -F" " '{ print $2 }'`                                                                           2>&1 >>$logfile
-  if [ -z "$CS_PID" ]
-  then
-    echo `date +"%b  %e %H:%M:%S "`"Process not found, try to start DNSmasq Control Daemon"                                                                             2>&1 >>$logfile
-    REPLACELBPHTMLAUTHDIR/bin/server_control.pl                                                                                2>&1 >>$logfile &
-    if [ $? -eq 0 ]
-    then
-      echo `date +"%b  %e %H:%M:%S "`"DNSmasq Control Daemon restart successfully completed."                                                                           2>&1 >>$logfile
-    else
-      echo `date +"%b  %e %H:%M:%S "`"DNSmasq Control Daemon cannot be started. That's bad. Check the logfile!"                                                         2>&1 >>$logfile
-    fi
-  else
-    echo `date +"%b  %e %H:%M:%S "`"Process ID $CS_PID found, no action"                                                                                                2>&1 >>$logfile
-  fi
-  echo `date +"%b  %e %H:%M:%S "`"Check config, if DNSmasq is enabled"                                                                                                  2>&1 >>$logfile
-  grep "DNSMASQ_USE=on" $plugconfigfile                                                                                                                                 2>&1 >>$logfile
-  if [ $? -ne 0 ]
-  then
-    echo `date +"%b  %e %H:%M:%S "`"DNSmasq is not enabled."                                                                                                            2>&1 >>$logfile
-    echo `date +"%b  %e %H:%M:%S "`"DNSmasq is not enabled."
-    service dnsmasq stop                                                                                                                                                2>&1 >>$logfile
-    exit 0
-  else
-    echo `date +"%b  %e %H:%M:%S "`"DNSmasq is enabled."                                                                                                                2>&1 >>$logfile
-    echo `date +"%b  %e %H:%M:%S "`"Try to restart DNSmasq"                                                                                                             2>&1 >>$logfile
-    service dnsmasq stop                                                                                                                                                2>&1 >>$logfile
-    echo `date +"%b  %e %H:%M:%S "`"Search for other DHCP Servers "                                                                                                     2>&1 >>$logfile
-    CHK_DHCP=`nmap --script broadcast-dhcp-discover 2>&1 |grep \| |grep -v "WARNING: No"`                                                                               2>&1 >>$logfile
-    echo $CHK_DHCP | tr '|' '\n' |grep "Server Identifier" 2>&1 >/dev/null
-    if [ $? -eq 0 ]
-    then
-      echo `date +"%b  %e %H:%M:%S "`"****************************************************"                                                                             2>&1 >>$logfile
-      echo `date +"%b  %e %H:%M:%S "`"*               ! ! W A R N I N G ! !              *"                                                                             2>&1 >>$logfile
-      echo `date +"%b  %e %H:%M:%S "`"*             Other DHCP Server detected!          *"                                                                             2>&1 >>$logfile
-      echo `date +"%b  %e %H:%M:%S "`"****************************************************"                                                                             2>&1 >>$logfile
-      echo $CHK_DHCP | tr '|' '\n'                                                                                                                                      2>&1 >>$logfile
-      echo `date +"%b  %e %H:%M:%S "`"dnsmasq will be started but you should check this!!"                                                                              2>&1 >>$logfile
-    fi
-    service dnsmasq start                                                                                                                                               2>&1 >>$logfile
-    if [ $? -eq 0 ]
-    then
-      echo `date +"%b  %e %H:%M:%S "`"Restart successful completed."                                                                                                    2>&1 >>$logfile
-      echo `date +"%b  %e %H:%M:%S "`"Restart successful completed."
-      exit 0
-    else
-      echo `date +"%b  %e %H:%M:%S "`"dnsmasq cannot be started. That's bad."                                                                                           2>&1 >>$logfile
-    fi
-  fi
+	/usr/bin/sudo -n "$HELPER" boot
 fi
 
-# When arriving here, something goes wrong
-echo `date +"%b  %e %H:%M:%S "`"Oh oh, I had problems. Please read the Plugin-Logfile for details."                                                                     2>&1 >>$logfile
-echo `date +"%b  %e %H:%M:%S "`"Oh oh, I had problems. Please read the Plugin-Logfile for details."
 exit 0
