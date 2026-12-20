@@ -4,7 +4,7 @@
 # loxberry-writable plugin folders.
 HELPER="REPLACELBHOMEDIR/sbin/plugins/dnsmasq/dnsmasq-root"
 
-echo "<INFO> Stopping DNSmasq Plugin Server Controller"
+# Control server of plugin versions before 2026.12.20
 /usr/bin/pkill -f "dnsmasq/bin/server_control.pl" > /dev/null 2>&1
 
 if [ -x "$HELPER" ]; then

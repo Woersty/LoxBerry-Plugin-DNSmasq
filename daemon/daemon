@@ -5,22 +5,19 @@
 # Required-Stop:     $remote_fs $syslog $network
 # Default-Start:     2 3 4 5
 # Default-Stop:      0 1 6
-# Short-Description: This file starts the Loxberry DNSmasq Plugin Config Daemon.
-# Description:       This file starts the Loxberry DNSmasq Plugin Config Daemon.
+# Short-Description: Applies the LoxBerry DNSmasq plugin configuration at boot.
+# Description:       Applies the LoxBerry DNSmasq plugin configuration at boot.
 ### END INIT INFO
 
 # Version 2026.12.20
 #
 # LoxBerry starts plugin daemons as root at boot. This script therefore does NOT
-# execute or source anything the "loxberry" user can modify. What needs root
-# (write the dnsmasq configuration, restart dnsmasq) is done by the root-owned
-# helper, which checks the plugin configuration first (see sbin/dnsmasq-root).
-# The control server (a Perl script in the plugin folder) is started as user
-# "loxberry". Messages go to the system log, not to a loxberry-writable file.
+# execute or read anything the "loxberry" user can modify. The root-owned helper
+# reads the plugin configuration (as user loxberry), checks it, writes the
+# dnsmasq configuration and starts or stops dnsmasq (see sbin/dnsmasq-root).
+# Messages go to the system log, not to a loxberry-writable file.
 
-export PATH="/sbin:/bin:/usr/sbin:/usr/bin:REPLACELBHOMEDIR/bin:REPLACELBHOMEDIR/sbin"
 HELPER="REPLACELBHOMEDIR/sbin/plugins/dnsmasq/dnsmasq-root"
-SERVER="REPLACELBPHTMLAUTHDIR/bin/server_control.pl"
 
 log() {
 	echo "$*"
@@ -32,22 +29,12 @@ if [ ! -x "$HELPER" ]; then
 	exit 0
 fi
 
-if [ "$(id -u)" -eq 0 ]; then
-	# Environment of LoxBerry (LBHOMEDIR, LBPLOG, ...) for the control server
-	if [ -r /etc/environment ]; then
-		set -a
-		. /etc/environment
-		set +a
-	fi
-	log "Applying DNSmasq plugin configuration"
-	"$HELPER" boot 2>&1 | /usr/bin/logger -t "loxberry-plugin-dnsmasq"
+# An old control server (plugin versions before 2026.12.20) is not used anymore.
+/usr/bin/pkill -f "dnsmasq/bin/server_control.pl" > /dev/null 2>&1
 
-	if /usr/bin/pgrep -f "dnsmasq/bin/server_control.pl" >/dev/null 2>&1; then
-		log "DNSmasq Control Daemon is already running"
-	else
-		log "Starting DNSmasq Control Daemon as user loxberry"
-		/sbin/runuser -u loxberry -- /usr/bin/nohup "$SERVER" >/dev/null 2>&1 &
-	fi
+log "Applying DNSmasq plugin configuration"
+if [ "$(id -u)" -eq 0 ]; then
+	"$HELPER" boot 2>&1 | /usr/bin/logger -t "loxberry-plugin-dnsmasq"
 else
 	/usr/bin/sudo -n "$HELPER" boot
 fi

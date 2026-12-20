@@ -28,14 +28,13 @@ for d in "$LBHOME/config/plugins/dnsmasq" "$LBHOME/log/plugins/dnsmasq"; do
 	fi
 done
 
-# Remove the old /etc/init.d/dnsmasq modification of earlier plugin versions and
-# take over the configuration with the new, checked mechanism (also on Debian 13).
+# Remove the old /etc/init.d/dnsmasq modification of earlier plugin versions. The
+# configuration (migrated by postupgrade.sh) is applied by the daemon below, with
+# the new, checked mechanism (also on Debian 13).
 "$HELPER_DIR/dnsmasq-root" legacy
-echo "<INFO> Applying DNSmasq plugin configuration (if the plugin is enabled)"
-"$HELPER_DIR/dnsmasq-root" boot
 
-# Stop a control daemon of an earlier version (it ran as root), then start the new
-# one (as user loxberry, see daemon/daemon)
+# An old control server (plugin versions before 2026.12.20, ran as root) is not
+# used anymore. The daemon applies the configuration (also on every boot).
 /usr/bin/pkill -f "dnsmasq/bin/server_control.pl" > /dev/null 2>&1
 sleep 1
 if [ -x "$LBHOME/system/daemons/plugins/DNSmasq" ]; then
