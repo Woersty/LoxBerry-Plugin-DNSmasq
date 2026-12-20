@@ -21,7 +21,8 @@ PATH=$PATH.":REPLACELBHOMEDIR/sbin"
 
 logfile="REPLACELBPLOGDIR/DNSmasq.log"
 INPUTFILE="/etc/init.d/dnsmasq"
-UPGRADEINPUTFILE="/etc/init.de/dnsmaq.dpkg-dist"
+UPGRADEINPUTFILE="/etc/init.d/dnsmasq.dpkg-dist"
+DEFAULTFILE="/etc/default/dnsmasq"
 BACKUPFILE="REPLACELBPCONFIGDIR/DNSmasq_dnsmasq_init.backup"
 plugdnsmasq="REPLACELBPCONFIGDIR/DNSmasq_dnsmasq.cfg"
 plugleasefile="REPLACELBPCONFIGDIR/DNSmasq_leases.cfg"
@@ -29,18 +30,57 @@ plughostsfile="REPLACELBPCONFIGDIR/DNSmasq_hosts.cfg"
 plugconfigfile="REPLACELBPCONFIGDIR/DNSmasq.cfg"
 flagfile="REPLACELBPCONFIGDIR/modify.me"
 
+# Since Debian 12 (bookworm) systemd starts dnsmasq through
+# /usr/share/dnsmasq/systemd-helper, not /etc/init.d/dnsmasq. Both read
+# /etc/default/dnsmasq, which is also where Debian documents DNSMASQ_OPTS
+# with --conf-file. So the plugin options go there.
+MARK_START="#### Start LoxBerry-Plugin DNSmasq"
+MARK_END="#### End LoxBerry-Plugin DNSmasq"
+
+# Remove the plugin block from a file, if present
+remove_plugin_block()
+{
+  if [ -w "$1" ] && grep -q "^$MARK_START" "$1"
+  then
+    echo `date +"%b  %e %H:%M:%S "`"Remove plugin settings from $1"                                                                                                   2>&1 >>$logfile
+    /bin/sed -i "/^$MARK_START/,/^$MARK_END/d" "$1"
+  fi
+}
+
+# Check the plugin config and add it to /etc/default/dnsmasq if it is valid
+apply_plugin_config()
+{
+  # Older plugin versions changed /etc/init.d/dnsmasq, which is not used by systemd
+  remove_plugin_block "$INPUTFILE"
+  remove_plugin_block "$DEFAULTFILE"
+  PLUGIN_OPTS="--dhcp-leasefile=$plugleasefile --log-facility=$logfile --addn-hosts=$plughostsfile --conf-file=$plugdnsmasq"
+  if [ -r "$plugdnsmasq" ] && dnsmasq --test $PLUGIN_OPTS >>$logfile 2>&1
+  then
+    echo `date +"%b  %e %H:%M:%S "`"$plugdnsmasq is VALID and used. Adding it to $DEFAULTFILE"                                                                       2>&1 >>$logfile
+    {
+      echo "$MARK_START"
+      echo "if [ -r \"$plugdnsmasq\" ]; then"
+      echo "  DNSMASQ_OPTS=\"\$DNSMASQ_OPTS $PLUGIN_OPTS\""
+      echo "fi"
+      echo "$MARK_END"
+    } >> "$DEFAULTFILE"
+  else
+    echo `date +"%b  %e %H:%M:%S "`"$plugdnsmasq is INVALID and NOT used!"                                                                                             2>&1 >>$logfile
+  fi
+}
+
 if [ -r $UPGRADEINPUTFILE ]
 then
 	echo `date +"%b  %e %H:%M:%S "`"$UPGRADEINPUTFILE found. Replacing $INPUTFILE."   							                                                        2>&1 >>$logfile
 	if [ -r $INPUTFILE ]
 	then
 		echo `date +"%b  %e %H:%M:%S "`"$INPUTFILE found. Checking if backup exists."   						                                                        2>&1 >>$logfile
-		if [ -r REPLACELBPCONFIGDIR/$INPUTFILE.old ]
+		if [ -r REPLACELBPCONFIGDIR/DNSmasq_dnsmasq_init.old ]
 		then
-			echo `date +"%b  %e %H:%M:%S "`"REPLACELBPCONFIGDIR/$INPUTFILE.old found. Do not backup $INPUTFILE."                                                        2>&1 >>$logfile
+			echo `date +"%b  %e %H:%M:%S "`"REPLACELBPCONFIGDIR/DNSmasq_dnsmasq_init.old found. Do not backup $INPUTFILE."                                                        2>&1 >>$logfile
 		else
-			echo `date +"%b  %e %H:%M:%S "`"Backup not found. Copy $INPUTFILE to REPLACELBPCONFIGDIR/$INPUTFILE.old."                                                   2>&1 >>$logfile
-			/bin/cp $INPUTFILE REPLACELBPCONFIGDIR/$INPUTFILE.old                                                     													2>&1 >>$logfile
+			echo `date +"%b  %e %H:%M:%S "`"Backup not found. Copy $INPUTFILE to REPLACELBPCONFIGDIR/DNSmasq_dnsmasq_init.old."                                                   2>&1 >>$logfile
+			/bin/cp $INPUTFILE REPLACELBPCONFIGDIR/DNSmasq_dnsmasq_init.old                                                     													2>&1 >>$logfile
 		fi
 	fi
 	echo `date +"%b  %e %H:%M:%S "`"Moving $UPGRADEINPUTFILE to $INPUTFILE"												                                                2>&1 >>$logfile
@@ -62,7 +102,7 @@ then
   chmod 644 $plugleasefile
   echo `date +"%b  %e %H:%M:%S "`"modify.me found. Installing DNSmasq Plugin."
   echo `date +"%b  %e %H:%M:%S "`"modify.me found. Installing."                                                                                                         2>&1 >>$logfile
-  grep '#### Start LoxBerry-Plugin DNSmasq' $INPUTFILE >/dev/null
+  grep -q '^#### Start LoxBerry-Plugin DNSmasq' $INPUTFILE $DEFAULTFILE 2>/dev/null
   if [ $? -eq 0 ]
   then
    echo `date +"%b  %e %H:%M:%S "`"Plugin modification already done."                                                                                                   2>&1 >>$logfile
@@ -80,23 +120,12 @@ then
    cp $INPUTFILE $BACKUPFILE                                                                                                                                            2>&1 >>$logfile
    echo `date +"%b  %e %H:%M:%S "`"Enable DNS Service for other Subnets than local Subnet, too."                                                                        2>&1 >>$logfile
    /bin/sed -i 's/--local-service//g' $INPUTFILE
-   LINENUM=$((`grep '### END INIT INFO' $INPUTFILE -n|head -n1|cut -d: -f1` + 2))
-   LINESTR="\n#### Start LoxBerry-Plugin DNSmasq\n if [ -r "$plugdnsmasq" ] \n then \n dnsmasq --test --dhcp-leasefile=$plugleasefile --log-facility=$logfile --addn-hosts=$plughostsfile --conf-file=$plugdnsmasq >>$logfile 2>&1 \n if [ \$? -eq 0 ]\n then \n  echo $plugdnsmasq is VALID and used!! \n   DNSMASQ_OPTS=\"\$DNSMASQ_OPTS --dhcp-leasefile=$plugleasefile --log-facility=$logfile --addn-hosts=$plughostsfile --conf-file=$plugdnsmasq\"\n else \n echo $plugdnsmasq is INVALID and NOT used!! \n  fi \n fi \n#### End LoxBerry-Plugin DNSmasq\n"
-   echo `date +"%b  %e %H:%M:%S "`"Remove older /tmp/LoxBerry_DNSmasq_plugin_tmp file if existent "                                                                     2>&1 >>$logfile
-   rm -f /tmp/LoxBerry_DNSmasq_plugin_tmp                                                                                                                               2>&1 >>$logfile
-   echo `date +"%b  %e %H:%M:%S "`"Adapt $INPUTFILE to use the LoxBerry DNSmasq-Plugin Config "                                                                         2>&1 >>$logfile
-   awk -v "n=$LINENUM" -v "s=$LINESTR" '
-      (NR==n) { n=-1 ; print s >"/tmp/LoxBerry_DNSmasq_plugin_tmp"}
-              { print $0 >>"/tmp/LoxBerry_DNSmasq_plugin_tmp"}
-          END { if (n>0) print s >>"/tmp/LoxBerry_DNSmasq_plugin_tmp"}'  $INPUTFILE
-   cat /tmp/LoxBerry_DNSmasq_plugin_tmp > $INPUTFILE
-   echo `date +"%b  %e %H:%M:%S "`"Remove /tmp/LoxBerry_DNSmasq_plugin_tmp file "                                                                                       2>&1 >>$logfile
-   rm -f /tmp/LoxBerry_DNSmasq_plugin_tmp                                                                                                                               2>&1 >>$logfile
    echo `date +"%b  %e %H:%M:%S "`"Adapt rights / owner for files in REPLACELBPCONFIGDIR "                                           2>&1 >>$logfile
    chown loxberry:loxberry REPLACELBPCONFIGDIR/DNSmasq*                                                                               2>&1 >>$logfile
    chmod 644 REPLACELBPCONFIGDIR/DNSmasq*                                                                                             2>&1 >>$logfile
    echo `date +"%b  %e %H:%M:%S "`"Adaptation completed"                                                                                                                2>&1 >>$logfile
   fi
+  apply_plugin_config
   echo `date +"%b  %e %H:%M:%S "`"Check, if DNSmasq Control Daemon is running"                                                                                          2>&1 >>$logfile
   CS_PID=`ps -ef|grep "dnsmasq/bin/server_control.pl"|grep -v grep |awk -F" " '{ print $2 }'`                                                                           2>&1 >>$logfile
   if [ -z "$CS_PID" ]
@@ -159,6 +188,7 @@ else
   echo `date +"%b  %e %H:%M:%S "`"Plugin modification already done."                                                                                                    2>&1 >>$logfile
   echo `date +"%b  %e %H:%M:%S "`"Enable DNS Service for other Subnets than local Subnet, too."                                                                         2>&1 >>$logfile
   /bin/sed -i 's/--local-service//g' $INPUTFILE
+  apply_plugin_config
   echo `date +"%b  %e %H:%M:%S "`"Check, if DNSmasq Control Daemon is running"                                                                                          2>&1 >>$logfile
   CS_PID=`ps -ef|grep "dnsmasq/bin/server_control.pl"|grep -v grep |awk -F" " '{ print $2 }'`                                                                           2>&1 >>$logfile
   if [ -z "$CS_PID" ]
