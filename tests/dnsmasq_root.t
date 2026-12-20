@@ -1,124 +1,224 @@
 #!/usr/bin/perl
-# Static tests for the root helper (sbin/dnsmasq-root), the sudoers file and the
-# root-run scripts. Nothing here executes a root sub-command: valid commands are
-# only run when the test is NOT root, where the helper must refuse with exit 77.
+# Offline tests for the DNSmasq plugin: root helper (validation, whitelist, config
+# generation), configuration migration, templates/language files and the scripts
+# that run as root. Nothing here executes a root sub-command; no network access.
 # Run: perl tests/dnsmasq_root.t
-
 use strict;
 use warnings;
 use Test::More;
 use FindBin;
+use File::Temp qw(tempdir);
+use JSON::PP ();
 
-my $root   = "$FindBin::Bin/..";
-my $helper = "$root/sbin/dnsmasq-root";
+my $root = "$FindBin::Bin/..";
+sub read_file { my ($p) = @_; open(my $fh, '<', $p) or die "Cannot read $p: $!"; local $/; my $d = <$fh>; $d =~ s/\r//g; return $d; }
 
-sub read_file {
-    my ($path) = @_;
-    open(my $fh, '<', $path) or die "Cannot read $path: $!";
-    local $/;
-    return <$fh>;
-}
+# --- Load the helper (it does not run main when loaded) --------------------------
+{ package main; do "$root/sbin/dnsmasq-root" or die "load helper: $@ $!"; }
+ok(defined &main::build, 'helper loads without running');
 
-# Runs bash with the helper sourced, calls $fn with $input on stdin.
-# Returns (stdout, stderr).
-sub call_fn {
-    my ($fn, $input) = @_;
-    my $in = "$FindBin::Bin/.tmp_input_$$";
-    open(my $o, '>', $in) or die $!;
-    print $o $input;
-    close $o;
-    my $err = "$in.err";
-    my $out = `bash -c 'source "$helper"; $fn < "$in" 2> "$err"'`;
-    my $e = -s $err ? read_file($err) : '';
-    unlink $in, $err;
-    return ($out, $e);
-}
-
-sub run_helper {
-    my @args = @_;
-    my $cmd = join(' ', 'bash', "'$helper'", @args, '2>&1');
-    my $out = `$cmd`;
-    return ($? >> 8, $out);
-}
-
-# --- Whitelist: harmless options pass --------------------------------------
-my ($out, $err) = call_fn('filter_cfg', <<'CFG');
+# --- Whitelist (free-text options) -------------------------------------------------
+my ($ok, $rej) = main::filter_extra(<<'CFG');
 no-hosts 
 bogus-priv
 # comment
 server=1.1.1.1#53
-dhcp-range=192.168.178.2,192.168.178.253,30m
-dhcp-option=option:router,192.168.178.1
 dhcp-host=11:22:33:44:55:66,example,30m              #.222
 address=/weather.loxone.com/192.168.1.5
 CFG
-is($err, '', 'valid configuration: no warnings');
-is($out, join("\n",
-    'no-hosts', 'bogus-priv', 'server=1.1.1.1#53',
-    'dhcp-range=192.168.178.2,192.168.178.253,30m',
-    'dhcp-option=option:router,192.168.178.1',
-    'dhcp-host=11:22:33:44:55:66,example,30m',
-    'address=/weather.loxone.com/192.168.1.5') . "\n",
-    'valid configuration: comments removed, lines kept');
+is_deeply($ok, ['no-hosts', 'bogus-priv', 'server=1.1.1.1#53', 'dhcp-host=11:22:33:44:55:66,example,30m',
+                'address=/weather.loxone.com/192.168.1.5'], 'whitelist: valid lines kept, comments removed');
+is(scalar @$rej, 0, 'whitelist: nothing rejected');
 
-# --- Whitelist: code execution and file options are rejected ----------------
-for my $bad ('dhcp-script=/opt/loxberry/x.sh', 'dhcp-luascript=/x.lua',
-             'conf-file=/opt/loxberry/config/x', 'conf-dir=/opt/loxberry/config',
-             'user=root', 'group=root', 'log-facility=/etc/passwd', 'pid-file=/etc/x',
-             'dhcp-leasefile=/etc/x', 'addn-hosts=/etc/shadow', 'hostsdir=/x',
-             'resolv-file=/x', 'dhcp-hostsfile=/x', 'dhcp-optsfile=/x',
-             'enable-tftp', 'tftp-root=/', 'read-ethers', 'dhcp-script = /x',
-             'dhcp-script', 'no-hosts=1', 'domain=', 'server=1.1.1.1;id',
-             'server=$(id)', 'server=`id`', 'address=/a/b\\c', 'server="x"') {
-    my ($o, $e) = call_fn('filter_cfg', "$bad\n");
-    is($o, '', "rejected: $bad");
-    like($e, qr/rejected/, "warning for: $bad");
+for my $bad ('dhcp-script=/opt/loxberry/x.sh', 'dhcp-luascript=/x.lua', 'conf-file=/opt/loxberry/config/x',
+             'conf-dir=/opt/loxberry/config', 'user=root', 'group=root', 'log-facility=/etc/passwd',
+             'pid-file=/etc/x', 'dhcp-leasefile=/etc/x', 'addn-hosts=/etc/shadow', 'hostsdir=/x',
+             'resolv-file=/x', 'dhcp-hostsfile=/x', 'dhcp-optsfile=/x', 'enable-tftp', 'tftp-root=/',
+             'read-ethers', 'dhcp-script = /x', 'dhcp-script', 'no-hosts=1', 'domain=',
+             'server=1.1.1.1;id', 'server=$(id)', 'server=`id`', 'address=/a/b\\c', 'server="x"',
+             "dhcp-script\t=\t/x") {
+    my ($o, $r) = main::filter_extra("$bad\n");
+    is_deeply($o, [], "rejected: $bad");
+    is(scalar @$r, 1, "reported: $bad");
 }
+($ok, $rej) = main::filter_extra("no-hosts\ndhcp-script=/x\nbogus-priv\n");
+is_deeply($ok, ['no-hosts', 'bogus-priv'], 'mixed: only the bad line is dropped');
+is($rej->[0]{line}, 2, 'mixed: line number reported');
+is($rej->[0]{option}, 'dhcp-script', 'mixed: option name reported');
 
-# --- Mixed file: only the bad line is dropped -------------------------------
-($out, $err) = call_fn('filter_cfg', "no-hosts\ndhcp-script=/x\nbogus-priv\n");
-is($out, "no-hosts\nbogus-priv\n", 'mixed file: dhcp-script dropped, rest kept');
+# --- Structured configuration -> dnsmasq lines ------------------------------------
+{ package main; require "$root/bin/lib/DNSmasqPlugin.pm" if 0; }
+unshift @INC, "$root/bin/lib";
+require DNSmasqPlugin;
+my $cfg = DNSmasqPlugin::defaults();
+$cfg->{DNS}{domain} = 'home.lan';
+$cfg->{DNS}{upstream} = ['1.1.1.1', '192.168.1.1'];
+$cfg->{DHCP} = { %{ $cfg->{DHCP} }, enabled => JSON::PP::true, range_start => '192.168.1.100', range_end => '192.168.1.200',
+    lease_time => '12h', router => '192.168.1.1', dns_servers => ['192.168.1.2'],
+    static => [{ mac => 'aa:bb:cc:dd:ee:ff', ip => '192.168.1.50', name => 'printer', lease_time => '' }] };
+$cfg->{HOSTS} = [{ ip => '192.168.1.10', names => 'nas nas.home.lan' }];
+$cfg->{EXTRA} = "cache-size=300\ndhcp-script=/tmp/evil\n";
+my $b = main::build($cfg);
+is_deeply($b->{errors}, [], 'build: valid configuration has no errors');
+my $conf = main::render_conf($b);
+like($conf, qr{^dhcp-leasefile=/var/lib/dnsmasq-loxberry/dnsmasq\.leases$}m, 'build: lease file in root-owned folder');
+like($conf, qr{^addn-hosts=/etc/dnsmasq-loxberry/hosts$}m, 'build: hosts file in root-owned folder');
+like($conf, qr{^dhcp-range=192\.168\.1\.100,192\.168\.1\.200,12h$}m, 'build: dhcp-range');
+like($conf, qr{^dhcp-host=aa:bb:cc:dd:ee:ff,192\.168\.1\.50,printer$}m, 'build: static lease');
+like($conf, qr{^server=1\.1\.1\.1$}m, 'build: upstream server');
+like($conf, qr{^cache-size=300$}m, 'build: extra option accepted');
+unlike($conf, qr/dhcp-script/, 'build: dhcp-script from extra options never reaches the config');
+is(scalar @{ $b->{rejected} }, 1, 'build: rejected extra line reported');
+is_deeply($b->{hosts}, ['192.168.1.10 nas nas.home.lan'], 'build: hosts');
 
-# --- Hosts file --------------------------------------------------------------
-($out, $err) = call_fn('filter_hosts', "192.168.1.5 a b.c\n# x\n999.1.1.1 x\n1.2.3.4 bad_name\n1.2.3.4 ok # c\n");
-is($out, "192.168.1.5 a b.c\n1.2.3.4 ok\n", 'hosts: valid lines kept, invalid dropped');
+# Invalid structured values are errors; nothing is generated from them
+for my $case (
+    [ 'DNS.domain',        sub { $_[0]{DNS}{domain} = 'bad domain;id' } ],
+    [ 'DNS.upstream[1]',   sub { $_[0]{DNS}{upstream} = ['1.1.1.1;rm'] } ],
+    [ 'DHCP.range_start',  sub { $_[0]{DHCP}{range_start} = '999.1.1.1' } ],
+    [ 'DHCP.lease_time',   sub { $_[0]{DHCP}{lease_time} = '12h,dhcp-script=/x' } ],
+    [ 'DHCP.router',       sub { $_[0]{DHCP}{router} = '1.1.1.1,2.2.2.2' } ],
+    [ 'DHCP.static[1].mac', sub { $_[0]{DHCP}{static}[0]{mac} = 'zz' } ],
+    [ 'DHCP.static[1].name', sub { $_[0]{DHCP}{static}[0]{name} = "x\ndhcp-script=/x" } ],
+    [ 'HOSTS[1].ip',       sub { $_[0]{HOSTS}[0]{ip} = '1.2.3' } ],
+    [ 'HOSTS[1].names',    sub { $_[0]{HOSTS}[0]{names} = 'bad_name' } ],
+    [ 'DNS.cache_size',    sub { $_[0]{DNS}{cache_size} = '1;x' } ],
+    [ 'DNS.interfaces',    sub { $_[0]{DNS}{interfaces} = ['eth0 --x'] } ],
+) {
+    my $c = JSON::PP->new->decode(JSON::PP->new->encode($cfg));
+    $case->[1]->($c);
+    my $r = main::build($c);
+    ok((grep { $_->{field} eq $case->[0] } @{ $r->{errors} }), "build: error for $case->[0]");
+}
+# no injected line in any generated output
+for my $line (@{ $b->{lines} }) { unlike($line, qr/script|conf-file|conf-dir/, "no dangerous line: $line"); }
 
-# --- Helper command line -----------------------------------------------------
-my ($rc, $o) = run_helper();
+# --- Helper command line (non-root: refuses) ------------------------------------------
+sub run_helper { my $o = `perl '$root/sbin/dnsmasq-root' @_ 2>&1`; return ($? >> 8, $o); }
+my ($rc) = run_helper();
 is($rc, 64, 'no command: usage');
-($rc, $o) = run_helper('rm -rf /');
+($rc) = run_helper('rm -rf /');
 is($rc, 64, 'unknown command: usage');
-($rc, $o) = run_helper('apply', 'extra');
+($rc) = run_helper('apply', 'extra');
 is($rc, 64, 'extra argument: usage');
 SKIP: {
     skip 'running as root, would execute the command', 2 if $> == 0;
-    ($rc, $o) = run_helper('apply');
-    is($rc, 77, 'valid command as non-root: refused (77)');
-    ($rc, $o) = run_helper('remove');
+    ($rc) = run_helper('apply');
+    is($rc, 77, 'apply as non-root: refused (77)');
+    ($rc) = run_helper('remove');
     is($rc, 77, 'remove as non-root: refused (77)');
 }
 
-# --- sudoers: exactly one rule, only the helper -----------------------------
+# --- Migration of the old configuration ---------------------------------------------
+my $dir = tempdir(CLEANUP => 1);
+sub put { my ($n, $c) = @_; open(my $o, '>', "$dir/$n") or die $!; print $o $c; close $o; }
+put('DNSmasq.cfg', "CONTROL_PORT=50003\nDNSMASQ_USE=on\nSORT_BY_IP=off\n");
+put('DNSmasq_dnsmasq.cfg', <<'OLD');
+no-hosts 
+no-resolv  
+bogus-priv
+domain=woersty
+server=192.168.178.1
+local=/woersty/
+expand-hosts
+
+dhcp-range=192.168.178.2,192.168.178.253,30m
+dhcp-option=option:router,192.168.178.1
+dhcp-option=option:ntp-server,130.149.7.7
+dhcp-host=11:22:33:44:55:66,example,30m              #.222
+dhcp-host=aa:bb:cc:dd:ee:ff,192.168.178.40
+dhcp-script=/opt/loxberry/evil.sh
+conf-dir=/etc/dnsmasq.d/,*.conf
+user=dnsmasq
+OLD
+put('DNSmasq_hosts.cfg', "192.168.178.222 example\n# c\n192.168.178.223 a b # x\n");
+my $m = DNSmasqPlugin::migrate_legacy($dir);
+ok($m, 'migration: old configuration found');
+ok(-e "$dir/pluginconfig.json", 'migration: pluginconfig.json written');
+ok(-e "$dir/DNSmasq_dnsmasq.cfg", 'migration: old files untouched');
+ok($m->{MAIN}{enabled}, 'migration: enabled');
+is($m->{DNS}{domain}, 'woersty', 'migration: domain');
+is_deeply($m->{DNS}{upstream}, ['192.168.178.1'], 'migration: upstream');
+is($m->{DHCP}{range_start}, '192.168.178.2', 'migration: dhcp range');
+is($m->{DHCP}{lease_time}, '30m', 'migration: lease time');
+is($m->{DHCP}{router}, '192.168.178.1', 'migration: router');
+is_deeply($m->{DHCP}{ntp_servers}, ['130.149.7.7'], 'migration: ntp');
+is(scalar @{ $m->{DHCP}{static} }, 2, 'migration: static leases');
+is($m->{DHCP}{static}[1]{ip}, '192.168.178.40', 'migration: static lease without name');
+is_deeply($m->{HOSTS}[1], { ip => '192.168.178.223', names => 'a b' }, 'migration: hosts');
+is($m->{EXTRA}, 'dhcp-script=/opt/loxberry/evil.sh', 'migration: only the dangerous line stays visible, system lines dropped');
+my $mb = main::build($m);
+is_deeply($mb->{errors}, [], 'migration: result passes the helper validation');
+is(scalar @{ $mb->{rejected} }, 1, 'migration: dhcp-script is rejected by the helper');
+unlike(main::render_conf($mb), qr/dhcp-script/, 'migration: dhcp-script not in the generated config');
+my $again = DNSmasqPlugin::load($dir);
+is($again->{DNS}{domain}, 'woersty', 'load: reads the migrated JSON');
+my $empty = tempdir(CLEANUP => 1);
+ok(!DNSmasqPlugin::migrate_legacy($empty), 'migration: nothing to do without old files');
+ok(DNSmasqPlugin::defaults()->{DNS}, 'load: defaults on a fresh install');
+
+# --- sudoers: exactly one rule, only the helper -----------------------------------------
 my @rules = grep { !/^\s*(#|$)/ } split /\n/, read_file("$root/sudoers/sudoers");
 is(scalar @rules, 1, 'sudoers: exactly one active rule');
-like($rules[0], qr{^%loxberry ALL = NOPASSWD: REPLACELBHOMEDIR/sbin/plugins/dnsmasq/dnsmasq-root$},
-     'sudoers: only the root-owned helper, no arguments wildcard');
+like($rules[0], qr{^%loxberry ALL = NOPASSWD: REPLACELBHOMEDIR/sbin/plugins/dnsmasq/dnsmasq-root$}, 'sudoers: only the helper');
 
-# --- Root-run scripts must not run loxberry-writable code as root -----------
+# --- Scripts run as root must not touch loxberry-writable code -------------------------------
 my $daemon = read_file("$root/daemon/daemon");
-unlike($daemon, qr/REPLACELBPCONFIGDIR|REPLACELBPLOGDIR|modify\.me/, 'daemon: no config/log folder access as root');
-like($daemon, qr{runuser -u loxberry}, 'daemon: control server is started as loxberry');
+unlike($daemon, qr/REPLACELBPCONFIGDIR|REPLACELBPLOGDIR|REPLACELBPHTMLAUTHDIR|REPLACELBPBINDIR|modify\.me/, 'daemon: no plugin folder access as root');
 my $uninstall = read_file("$root/uninstall/uninstall");
-unlike($uninstall, qr/REPLACELBPHTMLAUTHDIR|REPLACELBPCONFIGDIR|REPLACELBPBINDIR/, 'uninstall: no plugin folder code as root');
-unlike($uninstall, qr/kill -9/, 'uninstall: no kill -9 on parsed ps output');
-my $cgi = read_file("$root/webfrontend/htmlauth/bin/server_control.pl");
-unlike($cgi, qr{service dnsmasq (?:stop|start|restart)|system/daemons/plugins}, 'server_control: root actions only via helper');
-like($cgi, qr/LocalHost => '127\.0\.0\.1'/, 'server_control: listens on localhost only');
+unlike($uninstall, qr/REPLACELBPHTMLAUTHDIR|REPLACELBPCONFIGDIR|REPLACELBPBINDIR|kill -9/, 'uninstall: no plugin folder code as root');
+my $postroot = read_file("$root/postroot.sh");
+unlike($postroot, qr/REPLACELBPBINDIR|REPLACELBPHTMLAUTHDIR/, 'postroot: no plugin folder code as root');
+my $cgi = read_file("$root/webfrontend/htmlauth/index.cgi");
+unlike($cgi, qr{service dnsmasq|systemctl (?:stop|start|restart)}, 'cgi: root actions only via helper');
+like($cgi, qr{HTTP_X_REQUESTED_WITH}, 'cgi: save needs POST and the request header');
 
-# --- Shell syntax -------------------------------------------------------------
-for my $f ('sbin/dnsmasq-root', 'daemon/daemon', 'uninstall/uninstall', 'postroot.sh') {
+# --- Templates and language files ------------------------------------------------------------
+sub lang_keys {
+    my ($f) = @_;
+    my (%k, $sec);
+    for my $l (split /\n/, read_file($f)) {
+        if ($l =~ /^\[(\w+)\]/) { $sec = $1; next; }
+        if ($l =~ /^([A-Za-z0-9_]+)=(.*)$/ && defined $sec) { $k{"$sec.$1"} = $2; }
+    }
+    return \%k;
+}
+my $en = lang_keys("$root/templates/lang/language_en.ini");
+my $de = lang_keys("$root/templates/lang/language_de.ini");
+is_deeply([sort keys %$en], [sort keys %$de], 'language: German and English have the same keys');
+is_deeply([grep { $en->{$_} eq '' || $de->{$_} eq '' } sort keys %$en], [], 'language: no empty texts');
+my $tpl = read_file("$root/templates/settings.html");
+my %used = map { $_ => 1 } $tpl =~ /<TMPL_VAR\s+(UI\.[A-Z0-9_]+)>/g;
+is_deeply([grep { !exists $en->{$_} } sort keys %used], [], 'template: all UI texts exist in the language files');
+my $js = read_file("$root/webfrontend/html/dnsmasq.js");
+my %jsused = map { $_ => 1 } grep { !/_$/ } $js =~ /\btr\("([A-Za-z0-9_]+)"/g;   # "ERR_" + reason is built at runtime
+is_deeply([grep { !exists $en->{"JS.$_"} } sort keys %jsused], [], 'js: all texts exist in the language files');
+# every error reason the helper and the CGI can produce has a text
+for my $r (qw(invalid_hostname invalid_ip invalid_time invalid_mac invalid_interface invalid_number config_unreadable
+              config_invalid_json empty_configuration mkdir_failed write_failed dnsmasq_test_failed start_failed
+              helper_failed forbidden_characters option_not_allowed forbidden invalid_json save_failed)) {
+    ok(exists $en->{"JS.ERR_$r"}, "language: text for reason $r");
+}
+ok(-e "$root/webfrontend/html/dnsmasq.css", 'css exists');
+my %ids = map { $_ => 1 } $tpl =~ /\bid="([A-Za-z0-9_]+)"/g;
+my %jsids = map { $_ => 1 } $js =~ /\$\("([A-Za-z0-9_]+)"\)/g;
+is_deeply([grep { !exists $ids{$_} } sort keys %jsids], [], 'js: every element id used exists in the template');
+my $ifs = () = $tpl =~ /<TMPL_IF /g; my $endifs = () = $tpl =~ /<\/TMPL_IF>/g;
+is($ifs, $endifs, 'template: TMPL_IF blocks are balanced');
+
+# --- Shell/Perl syntax ---------------------------------------------------------------------------
+for my $f ('daemon/daemon', 'uninstall/uninstall', 'postroot.sh', 'postinstall.sh', 'postupgrade.sh', 'preupgrade.sh') {
     system("bash -n '$root/$f'");
     is($? >> 8, 0, "bash -n $f");
+}
+for my $f ('sbin/dnsmasq-root', 'bin/lib/DNSmasqPlugin.pm', 'bin/migrate.pl') {
+    system("perl -I'$root/bin/lib' -c '$root/$f' >" . ($^O eq 'MSWin32' ? 'NUL' : '/dev/null') . " 2>&1");
+    is($? >> 8, 0, "perl -c $f");
+}
+SKIP: {
+    skip 'node not available', 1 unless system('node --version >/dev/null 2>&1') == 0;
+    system("cd '$root' && node -e \"new Function(require('fs').readFileSync('webfrontend/html/dnsmasq.js','utf8'))\"");
+    is($? >> 8, 0, 'dnsmasq.js: syntax');
 }
 
 done_testing();
