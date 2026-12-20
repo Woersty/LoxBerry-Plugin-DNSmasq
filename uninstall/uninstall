@@ -9,4 +9,18 @@ else
 	echo "Process ID $CS_PID found, killing it"
 	kill -9 $CS_PID;
 fi
+# Remove the plugin settings, otherwise dnsmasq would still use the plugin
+# files after they are deleted
+for FILE in /etc/default/dnsmasq /etc/init.d/dnsmasq
+do
+	if [ -w "$FILE" ] && grep -q "^#### Start LoxBerry-Plugin DNSmasq" "$FILE"
+	then
+		echo "Removing DNSmasq plugin settings from $FILE"
+		sed -i '/^#### Start LoxBerry-Plugin DNSmasq/,/^#### End LoxBerry-Plugin DNSmasq/d' "$FILE"
+	fi
+done
+if command -v systemctl >/dev/null 2>&1
+then
+	systemctl try-restart dnsmasq >/dev/null 2>&1
+fi
 exit 0
