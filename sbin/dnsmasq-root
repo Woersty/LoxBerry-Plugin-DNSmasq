@@ -22,7 +22,7 @@
 #   boot     like apply if the plugin is enabled, else like deactivate
 #   deactivate  withdraw the generated configuration, keeping the settings
 #   restart  restart dnsmasq with the installed configuration
-#   stop     stop dnsmasq without changing configuration (unless other configs need it)
+#   stop     stop dnsmasq without changing configuration
 #   remove   withdraw the configuration and remove the helper's state (uninstall)
 #   legacy   remove the old /etc/init.d/dnsmasq modification of plugin < 2026
 #   foreign  list the files of others in /etc/dnsmasq.d (read only, needs no root:
@@ -511,12 +511,6 @@ sub cmd_deactivate {
 }
 
 sub cmd_stop {
-    my @active = map { $_->{name} } grep { $_->{active} } @{ other_configs() };
-    if (@active) {
-        my $r = service_report(undef, 'foreign_stop_blocked');
-        $r->{errors}[0]{value} = join(', ', @active);
-        return $r;
-    }
     return stop_dnsmasq() ? service_report('stopped') : service_report(undef, 'stop_failed');
 }
 

@@ -168,6 +168,34 @@
     });
   }
 
+  /* ---- Warnings before stopping dnsmasq ---- */
+  function foreignWarnings(s) {
+    var names = (s && s.foreign_active) || [];
+    var out = [];
+    if (names.length) { out.push(tr("WARN_FOREIGN") + " (" + names.join(", ") + ")"); }
+    if (names.indexOf("weather4lox.conf") >= 0) { out.push(tr("WARN_WEATHER4LOX")); }
+    return out;
+  }
+  // uses the saved settings, not what is typed in the form
+  function servesDhcp() {
+    return !!(cfg && cfg.MAIN.enabled && (cfg.DHCP.enabled || /^\s*dhcp-range\s*=/m.test(cfg.EXTRA || "")));
+  }
+  function stopQuestion() {
+    var parts = [tr("CONFIRM_STOP")];
+    if (servesDhcp()) { parts.push(tr("CONFIRM_STOP_DHCP")); }
+    return parts.concat(foreignWarnings(status)).join("\n\n");
+  }
+  function confirmStop() {
+    busy = true;
+    updateButtons();
+    // files of others may have changed since the last status update
+    refreshStatus().then(function () {
+      busy = false;
+      updateButtons();
+      if (status && status.active && window.confirm(stopQuestion())) { run("stop", {}, tr("REPORT_STOPPED"), tr("REPORT_SERVICE_FAILED")); }
+    });
+  }
+
   /* ---- Status ---- */
   var statusRequest = 0;
   function refreshStatus() {
@@ -182,9 +210,9 @@
       $("dm_plugin_config").textContent = tr(s.legacy_config ? "CONFIG_LEGACY" : s.plugin_config ? "CONFIG_INSTALLED" : "CONFIG_ABSENT");
       $("dm_last_apply").textContent = s.last_apply ?
         tr(s.last_apply.ok ? "REPORT_OK" : "LAST_APPLY_FAILED") + " · " + new Date(s.last_apply.time * 1000).toLocaleString() : "—";
-      var others = s.foreign_active || [];
-      $("dm_foreign").textContent = tr("ERR_foreign_stop_blocked") + " (" + others.join(", ") + ")";
-      $("dm_foreign").hidden = !others.length;
+      var warnings = foreignWarnings(s);
+      $("dm_foreign").textContent = warnings.join(" ");
+      $("dm_foreign").hidden = !warnings.length;
       $("dm_legacy").textContent = tr("ERR_legacy_config_present");
       $("dm_legacy").hidden = !s.legacy_config;
       updateButtons();
@@ -202,7 +230,7 @@
 
   function updateButtons() {
     $("dm_save").disabled = $("dm_reset").disabled = busy || !cfg;
-    $("dm_stop").disabled = busy || !status || !status.active || (status.foreign_active || []).length > 0;
+    $("dm_stop").disabled = busy || !status || !status.active;
     $("dm_restart").disabled = busy || !status || status.legacy_config;
     if (status) { $("dm_restart").textContent = tr(status.active ? "BTN_RESTART" : "BTN_START"); }
   }
@@ -274,9 +302,7 @@
       var config = fromForm();
       run("save", { config: config }, tr(config.MAIN.enabled ? "REPORT_SAVED" : "REPORT_DEACTIVATED"));
     });
-    $("dm_stop").addEventListener("click", function () {
-      if (window.confirm(tr("CONFIRM_STOP"))) { run("stop", {}, tr("REPORT_STOPPED"), tr("REPORT_SERVICE_FAILED")); }
-    });
+    $("dm_stop").addEventListener("click", confirmStop);
     $("dm_restart").addEventListener("click", function () {
       run("restart", {}, tr(status.active ? "REPORT_RESTARTED" : "REPORT_STARTED"), tr("REPORT_SERVICE_FAILED"));
     });

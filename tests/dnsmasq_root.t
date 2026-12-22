@@ -204,12 +204,9 @@ ok(DNSmasqPlugin::defaults()->{DNS}, 'load: defaults on a fresh install');
     no warnings "once";
     local $main::DRY_SERVICES = 1;
     my $r = main::cmd_stop();
-    is($r->{errors}[0]{reason}, 'foreign_stop_blocked', 'stop: rejected while Weather4Lox needs it');
-    ok(-f $main::P{conffile} && -f $main::P{hostsfile} && -l $link, 'blocked stop leaves configuration intact');
+    is_deeply($r->{messages}, ['stopped'], 'stop: allowed with weather4lox.conf, the web interface warns');
+    ok(-f $main::P{conffile} && -f $main::P{hostsfile} && -f $w4lconf && -l $link, 'stop leaves all configuration intact');
     unlink $w4lconf;
-    $r = main::cmd_stop();
-    is_deeply($r->{messages}, ['stopped'], 'stop: dnsmasq is stopped if Weather4Lox is not there');
-    ok(-f $main::P{conffile} && -f $main::P{hostsfile} && -l $link, 'successful stop leaves configuration intact');
     is(main::cmd_restart()->{errors}[0]{reason}, 'legacy_config_present', 'restart does not load the old symlink');
     open(my $w4l, '>', $w4lconf) or die;
     print $w4l "address=/x/192.0.2.9\n";
@@ -248,7 +245,7 @@ ok(DNSmasqPlugin::defaults()->{DNS}, 'load: defaults on a fresh install');
     }
 }
 
-# --- Files of others: what blocks stopping, what is shown --------------------------------
+# --- Files of others: what is warned about, what is shown --------------------------------
 {
     my $d = tempdir(CLEANUP => 1);
     my $c = "$d/dnsmasq.d";
@@ -259,7 +256,6 @@ ok(DNSmasqPlugin::defaults()->{DNS}, 'load: defaults on a fresh install');
     local $main::DRY_SERVICES = 1;
     my $write = sub { my ($p, $t) = @_; open(my $o, '>', $p) or die "$p: $!"; print $o $t; close $o; chmod 0644, $p; };
     my $listed = sub { join ' ', map { $_->{name} . ($_->{active} ? '' : '(off)') } @{ main::other_configs() } };
-    my $stop = sub { my $r = main::cmd_stop(); $r->{ok} ? 'stopped' : "$r->{errors}[0]{reason}: $r->{errors}[0]{value}" };
     my $readme = "# All files in this directory will be read by dnsmasq as \n# configuration files\n#\n\n";
     my $debian = "#CONFIG_DIR=/nowhere\nCONFIG_DIR=/etc/x\nCONFIG_DIR=$c,.dpkg-dist,.dpkg-old,.dpkg-new\n";
 
@@ -269,7 +265,6 @@ ok(DNSmasqPlugin::defaults()->{DNS}, 'load: defaults on a fresh install');
         $write->("$d/default", $def);
         $write->("$d/dnsmasq.conf", $main);
         is($listed->(), '', "$label: no foreign file");
-        is($stop->(), 'stopped', "$label: stop allowed without foreign file");
         $write->("$c/README", $readme);
         $write->("$c/loxberry-dnsmasq.conf", "no-hosts\n");
         $write->("$c/empty.conf", "\n   # only a comment\n");
@@ -277,13 +272,13 @@ ok(DNSmasqPlugin::defaults()->{DNS}, 'load: defaults on a fresh install');
         $write->("$c/backup.conf~", "no-hosts\n");
         $write->("$c/#edit.conf#", "no-hosts\n");
         is($listed->(), '', "$label: README, comments, own, hidden and backup files do not count");
-        is($stop->(), 'stopped', "$label: stop allowed with README only");
         $write->("$c/weather4lox.conf", "address=/x/192.0.2.9\n");
         is($listed->(), 'weather4lox.conf', "$label: weather4lox.conf");
-        is($stop->(), 'foreign_stop_blocked: weather4lox.conf', "$label: stop blocked by weather4lox.conf");
+        is_deeply(main::cmd_stop()->{messages}, ['stopped'], "$label: stop is not blocked by weather4lox.conf");
         unlink "$c/weather4lox.conf";
         $write->("$c/other.conf", "# c\n  no-hosts\n");
-        is($stop->(), 'foreign_stop_blocked: other.conf', "$label: stop blocked by any other .conf");
+        is($listed->(), 'other.conf', "$label: any other .conf is listed");
+        is_deeply(main::cmd_stop()->{messages}, ['stopped'], "$label: stop is not blocked by other files");
     }
 
     # a name without .conf: read by Debian's default, not with a *.conf filter
@@ -293,19 +288,16 @@ ok(DNSmasqPlugin::defaults()->{DNS}, 'load: defaults on a fresh install');
     $write->("$d/default", '');
     $write->("$d/dnsmasq.conf", "conf-dir=$c,*.conf\n");
     is($listed->(), 'extra(off) old.dpkg-old(off)', '*.conf only: other names are listed as not read');
-    is($stop->(), 'stopped', '*.conf only: they do not block');
     $write->("$d/default", "CONFIG_DIR=\"$c,.dpkg-dist,.dpkg-old,.dpkg-new\"\n");
     is($listed->(), 'extra old.dpkg-old(off)', 'Debian default plus *.conf line: union of both');
-    is($stop->(), 'foreign_stop_blocked: extra', 'Debian default: a file without .conf blocks');
 
     SKIP: {
-        skip 'needs Linux', 12 unless $^O eq 'linux';
+        skip 'needs Linux', 11 unless $^O eq 'linux';
         unlink glob("$c/*");
         $write->("$d/default", '');
         $write->("$c/secret.conf", "# comment\n");
         chmod 0600, "$c/secret.conf";
-        is($listed->(), 'secret.conf', 'not world-readable: counts, whoever asks');
-        is($stop->(), 'foreign_stop_blocked: secret.conf', 'not world-readable: blocks');
+        is($listed->(), 'secret.conf', 'not world-readable: counts as active, whoever asks');
         my $f = DNSmasqPlugin::foreign_files($c, main::other_configs());
         SKIP: {
             skip 'this user can read it', 1 if -r "$c/secret.conf";
@@ -415,10 +407,13 @@ for my $r (qw(invalid_hostname invalid_ip invalid_time invalid_mac invalid_inter
               config_invalid_json empty_configuration mkdir_failed write_failed dnsmasq_test_failed dnsmasq_test_failed_other start_failed
               helper_failed forbidden_characters option_not_allowed forbidden invalid_json save_failed internal_error request_failed
               http_error unexpected_response server_unreachable
-              stop_failed foreign_stop_blocked legacy_config_present restart_config_invalid)) {
+              stop_failed legacy_config_present restart_config_invalid)) {
     ok(exists $en->{"JS.ERR_$r"}, "language: text for reason $r");
 }
 ok(exists $en->{"JS.MSG_$_"}, "language: text for message $_") for qw(other_dhcp_server dhcp_probe_unavailable);
+ok(exists $en->{"JS.$_"}, "language: stop warning $_") for qw(CONFIRM_STOP CONFIRM_STOP_DHCP WARN_FOREIGN WARN_WEATHER4LOX);
+like($js, qr/\$\("dm_stop"\)\.disabled = busy \|\| !status \|\| !status\.active;/, 'stop button: only off while busy or stopped');
+like($js, qr/window\.confirm\(stopQuestion\(\)\)\) \{ run\("stop"/, 'stop: only after confirming');
 ok(-e "$root/webfrontend/html/dnsmasq.css", 'css exists');
 my %ids = map { $_ => 1 } $tpl =~ /\bid="([A-Za-z0-9_]+)"/g;
 my %jsids = map { $_ => 1 } $js =~ /\$\("([A-Za-z0-9_]+)"\)/g;
