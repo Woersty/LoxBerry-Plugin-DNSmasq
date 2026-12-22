@@ -1,0 +1,8 @@
+# Sudoers file for the DNSmasq plugin.
+#
+# Least privilege: the loxberry group may run exactly ONE program as root, the
+# plugin's own helper. It is installed by postroot.sh into a root-owned folder
+# and only accepts a fixed list of sub-commands (see sbin/dnsmasq-root).
+# Do NOT add generic commands (sh, rm, tee, service, systemctl, ...) or scripts
+# from the loxberry-writable plugin folders here.
+%loxberry ALL = NOPASSWD: REPLACELBHOMEDIR/sbin/plugins/dnsmasq/dnsmasq-root

@@ -1,6 +1,8 @@
 #!/usr/bin/perl
 # 
-# Version 2018.12.04
+# Version 2026.12.20
+# Runs as user loxberry (started by the daemon). Everything that needs root is
+# done by the root-owned helper via sudo, which checks the configuration first.
 # LoxBerry DNSmasq Plugin Control Server
 # 04.12.2018 20:59:11
 #
@@ -23,6 +25,29 @@ my $data;
 my $logfile = "DNSmasq.log";
 my $loglevel = LoxBerry::System::pluginloglevel();
 my $loglevel_at_start = $loglevel;
+my $helper = "$lbhomedir/sbin/plugins/dnsmasq/dnsmasq-root";
+
+# Runs the root helper via sudo (no shell, fixed command names only).
+# Returns (exit code, output). Output is written to the log.
+sub run_helper
+{
+	my ($cmd) = @_;
+	return (1, "invalid helper command") unless $cmd =~ /^(?:apply|stop)$/;
+	my $out = "";
+	my $pid = open(my $ph, "-|");
+	if (!defined $pid) { return (1, "fork failed: $!"); }
+	if ($pid == 0)
+	{
+		open(STDERR, ">&", \*STDOUT);
+		exec("/usr/bin/sudo", "-n", $helper, $cmd) or exit 127;
+	}
+	{ local $/; $out = <$ph>; }
+	close($ph);
+	my $rc = $? >> 8;
+	$out = "" unless defined $out;
+	foreach my $line (split /\n/, $out) { LOGINF "helper: ".$line if $line ne ""; }
+	return ($rc, $out);
+}
 
 # Read strings
 my %L   = LoxBerry::System::readlanguage("language.ini");
@@ -62,7 +87,7 @@ use IO::Socket::INET;
 $| = 1; # auto-flush on socket
  
 # Creating a listening socket
-my $socket = new IO::Socket::INET ( LocalHost => '0.0.0.0', LocalPort => "$control_port", Proto => 'tcp',	Listen => 5, Reuse => 1);
+my $socket = new IO::Socket::INET ( LocalHost => '127.0.0.1', LocalPort => "$control_port", Proto => 'tcp',	Listen => 5, Reuse => 1);
 LOGERR $L{'SERVER_CONTROL.ERR_CREATE_SOCKET'}." ".$!." @".__LINE__ unless $socket;
 LOGWARN $L{'SERVER_CONTROL.ERR_EXIT'} unless $socket;
 exit 1 unless $socket;
@@ -89,17 +114,16 @@ while(1)
 	if ( "$data" eq "StOp_DNSmasq" )
 	{
 		LOGWARN $L{'SERVER_CONTROL.STOP_REQUEST'};
-		system("cd; service dnsmasq stop >>$logfilename 2>&1") if ( $loglevel eq 7 );
-		system("cd; service dnsmasq stop >/dev/null 2>&1")     if ( $loglevel ne 7 );
+		my ($rc, $out) = run_helper("stop");
+		LOGERR "Stop failed (rc=$rc)" if $rc ne 0;
 		sleep 1;
 		$data = "TXT_CONTROL_DAEMON_OK";
 	}
 	elsif ( "$data" eq "ReStArT_DNSmasq" )
 	{
 		LOGWARN $L{'SERVER_CONTROL.RESTART_REQUEST'};
-		system("cd; $lbhomedir/system/daemons/plugins/DNSmasq >>$logfilename 2>&1") if ( $loglevel eq 7 );
-		system("cd; $lbhomedir/system/daemons/plugins/DNSmasq >/dev/null 2>&1")     if ( $loglevel ne 7 );
-		if ($? ne 0) 
+		my ($rc, $out) = run_helper("apply");
+		if ($rc ne 0) 
 		{
 			$data = "TXT_CONTROL_DAEMON_FAILED";
 		} 

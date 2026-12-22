@@ -1,17 +1,45 @@
+#!/bin/bash
 
-echo `date +"%b  %e %H:%M:%S "`"Enable DNS Service for other Subnets than local Subnet, too."                                                                         2>&1 >>$logfile
-INPUTFILE="/etc/init.d/dnsmasq"
-/bin/sed -i 's/--local-service//g' $INPUTFILE
+# Runs as root at the end of installation and upgrade.
+# Arguments: $1 temp folder, $2 plugin short name, $3 plugin folder, $4 version,
+#            $5 LoxBerry home, $6 full temp path of the installation
 
-echo `date +"%b  %e %H:%M:%S "`"Check, if DNSmasq Control Daemon is running"                                                                                          
-CS_PID=`ps -ef|grep "dnsmasq/bin/server_control.pl"|grep -v grep |awk -F" " '{ print $2 }'`                                                                           
-if [ -z "$CS_PID" ]
-then
-	echo "Not running => ok"
-else
-	echo "Process ID $CS_PID found, killing it"
-	kill -9 $CS_PID;
+PTEMPPATH=$6
+LBHOME=${5:-$LBHOMEDIR}
+HELPER_SRC="${PTEMPPATH:-$PWD}/sbin/dnsmasq-root"
+HELPER_DIR="$LBHOME/sbin/plugins/dnsmasq"
+
+# The root helper must live in a root-owned location, NOT in the
+# loxberry-writable plugin folders, otherwise sudo access would be root access.
+if [ ! -f "$HELPER_SRC" ]; then
+	echo "<ERROR> Root helper not found in installation package: $HELPER_SRC"
+	exit 2
 fi
-	echo "Restarting dnsmasq and control daemon in 5 seconds"
-	echo `sleep 5;systemctl restart dnsmasq >/dev/null 2>&1; sleep 1; REPLACELBHOMEDIR/system/daemons/plugins/DNSmasq >/dev/null 2>&1`&
+
+# LoxBerry reinstalls dpkg/apt packages before postupgrade restores settings.
+# Only install dnsmasq if missing, here after the old configuration was restored.
+if [ "$(dpkg-query -W -f='${db:Status-Status}' dnsmasq 2>/dev/null)" != installed ]; then
+	if ! apt-get update || ! DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends install dnsmasq; then
+		echo "<ERROR> Could not install dnsmasq"
+		exit 2
+	fi
+fi
+
+install -d -o root -g root -m 0755 "$LBHOME/sbin/plugins" "$HELPER_DIR" || exit 2
+install -o root -g root -m 0755 "$HELPER_SRC" "$HELPER_DIR/dnsmasq-root" || exit 2
+echo "<OK> Root helper installed"
+
+# Earlier versions ran as root and left root-owned files in the plugin folders
+# (leases file, logfile). Hand them over; -P/-h never follow symlinks, only
+# regular single-link files are changed.
+for d in "$LBHOME/config/plugins/dnsmasq" "$LBHOME/log/plugins/dnsmasq"; do
+	if [ -d "$d" ] && [ ! -L "$d" ]; then
+		find -P "$d" -maxdepth 1 -type f -links 1 ! -user loxberry -exec chown -h loxberry:loxberry {} +
+	fi
+done
+
+# Do not restart an existing DNS service during installation. Apply the saved
+# settings on the next boot or when the user explicitly saves them.
+"$HELPER_DIR/dnsmasq-root" legacy || exit 2
+
 exit 0
