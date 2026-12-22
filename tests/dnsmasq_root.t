@@ -41,6 +41,15 @@ for my $bad ('dhcp-script=/opt/loxberry/x.sh', 'dhcp-luascript=/x.lua', 'conf-fi
     is_deeply($o, [], "rejected: $bad");
     is(scalar @$r, 1, "reported: $bad");
 }
+# dnsmasq splits lines longer than 1024 bytes: the tail would become an option of its own
+{
+    my $head = 'txt-record=a,';
+    my ($o, $r) = main::filter_extra($head . ('x' x (1024 - length $head)) . "dhcp-script=/tmp/evil\n");
+    is_deeply($o, [], 'long line: not accepted');
+    is($r->[0]{reason}, 'line_too_long', 'long line: reported');
+    ($o) = main::filter_extra($head . ('x' x (1000 - length $head)) . "\n");
+    is(scalar @$o, 1, 'line of 1000 bytes: accepted');
+}
 ($ok, $rej) = main::filter_extra("no-hosts\ndhcp-script=/x\nbogus-priv\n");
 is_deeply($ok, ['no-hosts', 'bogus-priv'], 'mixed: only the bad line is dropped');
 is($rej->[0]{line}, 2, 'mixed: line number reported');

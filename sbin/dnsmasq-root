@@ -70,6 +70,7 @@ our %ALLOWED_VALUED = map { $_ => 1 } qw(
     max-cache-ttl min-cache-ttl cache-size dns-forward-max host-record cname srv-host
     txt-record mx-host mx-target ptr-record bogus-nxdomain ignore-address alias port);
 
+my $MAX_LINE    = 1000;
 my $HOSTNAME_RE = qr/^(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$/;
 my $LABEL_RE    = qr/^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/;
 my $MAC_RE      = qr/^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$/;
@@ -100,6 +101,12 @@ sub filter_extra {
         next if $line eq '' || $line =~ /^#/;
         $line =~ s/\s+#.*$//;                      # comment: # at start or after whitespace
         my $show = length($raw) > 80 ? substr($raw, 0, 80) . "..." : $raw;
+        # dnsmasq reads its files with fgets() into 1025 bytes: the rest of a longer
+        # line would be parsed as a new line and so bypass the whitelist.
+        if (length($line) > $MAX_LINE) {
+            push @rej, { line => $n, text => $show, reason => "line_too_long" };
+            next;
+        }
         if ($line !~ $EXTRA_CHARS) {
             push @rej, { line => $n, text => $show, reason => "forbidden_characters" };
             next;
@@ -219,6 +226,10 @@ sub build {
         my @bad = grep { $_ !~ $HOSTNAME_RE } @names;
         if (@bad) { $e->("HOSTS[$n].names", "invalid_hostname", $bad[0]); next; }
         push @h, join(' ', $ip, @names);
+    }
+
+    for my $line (@l, @h) {
+        $e->("config", "line_too_long", substr($line, 0, 80) . "...") if length($line) > $MAX_LINE;
     }
 
     # Free text (advanced): whitelist, rejected lines are reported but not fatal
