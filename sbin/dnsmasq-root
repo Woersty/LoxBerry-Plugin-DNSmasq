@@ -19,9 +19,11 @@
 # Usage: dnsmasq-root <command>        (no other arguments are accepted)
 #   check    validate the configuration, change nothing (report only)
 #   apply    validate, install the configuration, restart dnsmasq
-#   boot     like apply if the plugin is enabled, else like stop
-#   stop     remove the plugin configuration and stop dnsmasq
-#   remove   like stop, plus remove the helper's own state (uninstall)
+#   boot     like apply if the plugin is enabled, else like deactivate
+#   deactivate  withdraw the generated configuration, keeping the settings
+#   restart  restart dnsmasq with the installed configuration
+#   stop     stop dnsmasq without changing configuration (unless Weather4Lox uses it)
+#   remove   withdraw the configuration and remove the helper's state (uninstall)
 #   legacy   remove the old /etc/init.d/dnsmasq modification of plugin < 2026
 #
 # All commands print one JSON report on stdout:
@@ -288,6 +290,12 @@ sub capture {
 our $DRY_SERVICES = 0;                                # tests only: do not touch the real service
 sub restart_dnsmasq { return 1 if $DRY_SERVICES; return run_cmd('systemctl', 'restart', 'dnsmasq') == 0 || run_cmd('service', 'dnsmasq', 'restart') == 0; }
 sub stop_dnsmasq    { return 1 if $DRY_SERVICES; return run_cmd('systemctl', 'stop', 'dnsmasq') == 0 || run_cmd('service', 'dnsmasq', 'stop') == 0; }
+sub active_dnsmasq  { return !$DRY_SERVICES && run_cmd('systemctl', 'is-active', '--quiet', 'dnsmasq') == 0; }
+
+sub remove_legacy_link {
+    my $path = "$P{confdir}/dnsmasq_plugin.conf";
+    return !-l $path || unlink($path);
+}
 
 # Arguments for "dnsmasq --test". On Debian the init script passes the conf-dir
 # from /etc/default/dnsmasq (CONFIG_DIR) as a command line option, so a plain
@@ -365,8 +373,10 @@ sub cmd_apply {
     }
     ensure_conf_dir();
 
-    stop_dnsmasq();
+    # Our own running DHCP server must not answer the probe for other DHCP servers.
+    my $stopped = 0;
     if (@{ $b->{lines} } && grep { /^dhcp-range=/ } @{ $b->{lines} } and run_cmd('which', 'nmap') == 0) {
+        $stopped = stop_dnsmasq() if active_dnsmasq();
         my ($rc, $out) = capture('timeout', '30', 'nmap', '--script', 'broadcast-dhcp-discover');
         push @{$r{messages}}, "other_dhcp_server" if $out =~ /Server Identifier/;
     }
@@ -374,8 +384,9 @@ sub cmd_apply {
     my $oldconf  = slurp($P{conffile});
     my $oldhosts = slurp($P{hostsfile});
     my $hostscontent = join("\n", @{ $b->{hosts} }) . (@{ $b->{hosts} } ? "\n" : "");
-    if (!write_atomic($P{hostsfile}, $hostscontent, 0644) || !write_atomic($P{conffile}, render_conf($b), 0644)) {
+    if (!remove_legacy_link() || !write_atomic($P{hostsfile}, $hostscontent, 0644) || !write_atomic($P{conffile}, render_conf($b), 0644)) {
         push @{$r{errors}}, { field => "system", reason => "write_failed" };
+        restart_dnsmasq() if $stopped;
         return \%r;
     }
     my ($rc, $out, $own_ok) = test_dnsmasq();
@@ -383,9 +394,9 @@ sub cmd_apply {
         $out =~ s/\s+$//;
         push @{$r{errors}}, { field => "dnsmasq", reason => ($own_ok ? "dnsmasq_test_failed_other" : "dnsmasq_test_failed"), value => $out };
         if (defined $oldconf) { write_atomic($P{conffile}, $oldconf, 0644); } else { unlink $P{conffile}; }
-        if (defined $oldhosts) { write_atomic($P{hostsfile}, $oldhosts, 0644); }
+        if (defined $oldhosts) { write_atomic($P{hostsfile}, $oldhosts, 0644); } else { unlink $P{hostsfile}; }
         push @{$r{messages}}, "previous_restored";
-        restart_dnsmasq();
+        restart_dnsmasq() if $stopped;
         return \%r;
     }
     if (restart_dnsmasq()) { $r{ok} = 1; push @{$r{messages}}, "restarted"; }
@@ -393,31 +404,53 @@ sub cmd_apply {
     return \%r;
 }
 
-sub cmd_stop {
-    my %r = (ok => 1, errors => [], rejected => [], messages => []);
-    unlink $P{conffile}, $P{hostsfile};
-    if (-f $P{w4lconf}) {
-        push @{$r{messages}}, "weather4lox_restart";
-        restart_dnsmasq();
-    } else {
-        stop_dnsmasq();
-        push @{$r{messages}}, "stopped";
+sub service_report {
+    my ($message, $reason) = @_;
+    return { ok => $message ? 1 : 0, rejected => [],
+        messages => $message ? [$message] : [],
+        errors => $reason ? [{ field => 'dnsmasq', reason => $reason }] : [] };
+}
+
+sub cmd_deactivate {
+    my $changed = (-l "$P{confdir}/dnsmasq_plugin.conf") || grep { -e $_ || -l $_ } ($P{conffile}, $P{hostsfile});
+    return service_report(undef, 'write_failed') unless remove_legacy_link();
+    for my $path ($P{conffile}, $P{hostsfile}) {
+        return service_report(undef, 'write_failed') if (-e $path || -l $path) && !unlink($path);
     }
-    return \%r;
+    if ($changed && active_dnsmasq()) {
+        return service_report(undef, 'start_failed') unless restart_dnsmasq();
+    }
+    return service_report('deactivated');
+}
+
+sub cmd_stop {
+    return service_report(undef, 'weather4lox_stop_blocked') if -f $P{w4lconf};
+    return stop_dnsmasq() ? service_report('stopped') : service_report(undef, 'stop_failed');
+}
+
+sub cmd_restart {
+    return service_report(undef, 'legacy_config_present') if -l "$P{confdir}/dnsmasq_plugin.conf";
+    my ($rc, $out) = capture(test_args_full());
+    if ($rc != 0) {
+        my $r = service_report(undef, 'restart_config_invalid');
+        $r->{errors}[0]{value} = $out;
+        return $r;
+    }
+    return restart_dnsmasq() ? service_report('restarted') : service_report(undef, 'start_failed');
 }
 
 sub cmd_remove {
     legacy_cleanup();
-    my $r = cmd_stop();
+    my $r = cmd_deactivate();
     unlink $P{leasefile}, $P{status};
     rmdir $P{hostsdir}; rmdir $P{statedir};
     return $r;
 }
 
-sub usage { print STDERR "Usage: $0 check|apply|boot|stop|remove|legacy - see header of this script\n"; exit 64; }
+sub usage { print STDERR "Usage: $0 check|apply|boot|deactivate|restart|stop|remove|legacy - see header of this script\n"; exit 64; }
 
 sub main {
-    usage() unless @_ == 1 && $_[0] =~ /^(?:check|apply|boot|stop|remove|legacy)$/;
+    usage() unless @_ == 1 && $_[0] =~ /\A(?:check|apply|boot|deactivate|restart|stop|remove|legacy)\z/;
     my $cmd = $_[0];
     if ($> != 0) { print STDERR "Must be run as root (via sudo)\n"; exit 77; }
 
@@ -431,7 +464,9 @@ sub main {
     my $r;
     if    ($cmd eq 'check')  { $r = cmd_apply($cfgfile, 1); }
     elsif ($cmd eq 'apply')  { $r = cmd_apply($cfgfile, 0); }
-    elsif ($cmd eq 'boot')   { $r = plugin_enabled($cfgfile) ? cmd_apply($cfgfile, 0) : cmd_stop(); }
+    elsif ($cmd eq 'boot')   { $r = plugin_enabled($cfgfile) ? cmd_apply($cfgfile, 0) : cmd_deactivate(); }
+    elsif ($cmd eq 'deactivate') { $r = cmd_deactivate(); }
+    elsif ($cmd eq 'restart') { $r = cmd_restart(); }
     elsif ($cmd eq 'stop')   { $r = cmd_stop(); }
     elsif ($cmd eq 'remove') { $r = cmd_remove(); }
     else                     { legacy_cleanup(); $r = { ok => 1, errors => [], rejected => [], messages => ["legacy_done"] }; }
@@ -439,7 +474,7 @@ sub main {
     $r->{time} = time();
     $r->{command} = $cmd;
     my $json = JSON::PP->new->canonical->encode($r);
-    if ($cmd ne 'remove' && -d $P{statedir}) { write_atomic($P{status}, "$json\n", 0644); }
+    if ($cmd =~ /\A(?:apply|deactivate|boot)\z/ && -d $P{statedir}) { write_atomic($P{status}, "$json\n", 0644); }
     print "$json\n";
     exit($r->{ok} ? 0 : 1);
 }

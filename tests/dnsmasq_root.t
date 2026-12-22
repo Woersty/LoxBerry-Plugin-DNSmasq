@@ -165,23 +165,36 @@ ok(DNSmasqPlugin::defaults()->{DNS}, 'load: defaults on a fresh install');
         w4lconf => "$d/dnsmasq.d/weather4lox.conf");
     mkdir "$d/dnsmasq.d"; mkdir "$d/h";
     for my $f ($main::P{conffile}, $main::P{hostsfile}, $main::P{w4lconf}) { open(my $o, '>', $f) or die; print $o "x\n"; close $o; }
+    my $target = "$d/legacy.cfg";
+    open(my $legacy, '>', $target) or die;
+    print $legacy "local=/home.test/\n";
+    close $legacy;
+    my $link = "$d/dnsmasq.d/dnsmasq_plugin.conf";
+    symlink($target, $link) or die;
     no warnings "once";
     local $main::DRY_SERVICES = 1;
     my $r = main::cmd_stop();
-    ok(-f $main::P{w4lconf}, 'stop: weather4lox.conf is not removed');
-    ok(!-e $main::P{conffile} && !-e $main::P{hostsfile}, 'stop: own files are removed');
-    is_deeply($r->{messages}, ['weather4lox_restart'], 'stop: dnsmasq is restarted, not stopped, while Weather4Lox needs it');
-    $r = main::cmd_remove();
-    ok(-f $main::P{w4lconf}, 'remove (uninstall): weather4lox.conf is not removed');
+    is($r->{errors}[0]{reason}, 'weather4lox_stop_blocked', 'stop: rejected while Weather4Lox needs it');
+    ok(-f $main::P{conffile} && -f $main::P{hostsfile} && -l $link, 'blocked stop leaves configuration intact');
     unlink $main::P{w4lconf};
     $r = main::cmd_stop();
     is_deeply($r->{messages}, ['stopped'], 'stop: dnsmasq is stopped if Weather4Lox is not there');
+    ok(-f $main::P{conffile} && -f $main::P{hostsfile} && -l $link, 'successful stop leaves configuration intact');
+    is(main::cmd_restart()->{errors}[0]{reason}, 'legacy_config_present', 'restart does not load the old symlink');
+    open(my $w4l, '>', $main::P{w4lconf}) or die;
+    close $w4l;
+    $r = main::cmd_deactivate();
+    is_deeply($r->{messages}, ['deactivated'], 'deactivation is distinct from stopping');
+    ok(!-e $main::P{conffile} && !-e $main::P{hostsfile}, 'deactivate withdraws only generated files');
+    ok(!-l $link && -f $target, 'deactivate removes the old link and keeps its target');
+    $r = main::cmd_remove();
+    ok(-f $main::P{w4lconf}, 'remove (uninstall): weather4lox.conf is not removed');
 
     is_deeply([main::test_args_full()], ['dnsmasq', '--test', "--conf-dir=$d/dnsmasq.d,*.conf"],
         'dnsmasq --test reads the conf directory explicitly (Debian passes it only via /etc/default/dnsmasq)');
     like(join(' ', main::test_args_own()), qr{--conf-file=\Q$d\E/dnsmasq\.d/loxberry-dnsmasq\.conf$}, 'own file is tested alone');
     SKIP: {
-        skip 'needs a POSIX shell', 6 if $^O eq 'MSWin32';
+        skip 'needs a POSIX shell', 8 if $^O eq 'MSWin32';
         # fake dnsmasq: "bad" file in the conf dir makes the full test fail, the own file alone is fine
         my $bin = tempdir(CLEANUP => 1);
         open(my $o, '>', "$bin/dnsmasq") or die;
@@ -190,11 +203,13 @@ ok(DNSmasqPlugin::defaults()->{DNS}, 'load: defaults on a fresh install');
         local $ENV{PATH} = "$bin:$ENV{PATH}";
         my ($rc, $out, $own) = main::test_dnsmasq();
         is($rc, 0, 'test_dnsmasq: ok if all files are fine');
+        is_deeply(main::cmd_restart()->{messages}, ['restarted'], 'restart works with a valid configuration');
         open($o, '>', "$d/dnsmasq.d/zz-bad.conf") or die; print $o "x\n"; close $o;
         ($rc, $out, $own) = main::test_dnsmasq();
         isnt($rc, 0, 'test_dnsmasq: another file in the conf directory makes it fail');
         like($out, qr/zz-bad\.conf/, 'test_dnsmasq: output names the file');
         is($own, 1, 'test_dnsmasq: own file is reported as fine');
+        is(main::cmd_restart()->{errors}[0]{reason}, 'restart_config_invalid', 'restart refuses an invalid configuration');
         open($o, '>', $main::P{conffile}) or die; print $o "bogus\n"; close $o;
         ($rc, $out, $own) = main::test_dnsmasq();
         isnt($rc, 0, 'test_dnsmasq: fails with own bad file');
@@ -214,9 +229,15 @@ my $uninstall = read_file("$root/uninstall/uninstall");
 unlike($uninstall, qr/REPLACELBPHTMLAUTHDIR|REPLACELBPCONFIGDIR|REPLACELBPBINDIR|kill -9/, 'uninstall: no plugin folder code as root');
 my $postroot = read_file("$root/postroot.sh");
 unlike($postroot, qr/REPLACELBPBINDIR|REPLACELBPHTMLAUTHDIR/, 'postroot: no plugin folder code as root');
+ok(!-e "$root/dpkg/apt", 'installer: no early APT reinstall');
+for my $legacy (qw(DNSmasq.cfg DNSmasq_dnsmasq.cfg DNSmasq_hosts.cfg)) {
+    ok(!-e "$root/config/$legacy", "installer: no bundled legacy config $legacy");
+}
 my $cgi = read_file("$root/webfrontend/htmlauth/index.cgi");
 unlike($cgi, qr{service dnsmasq|systemctl (?:stop|start|restart)}, 'cgi: root actions only via helper');
 like($cgi, qr{HTTP_X_REQUESTED_WITH}, 'cgi: save needs POST and the request header');
+like($cgi, qr/\$q->url_param\('action'\)/, 'cgi: routes JSON POSTs by the query string');
+unlike($cgi, qr/\$log->LOG(?!START\b|END\b)\w+/, 'cgi: uses LoxBerry logging methods, not procedural LOG helpers');
 
 # --- Templates and language files ------------------------------------------------------------
 sub lang_keys {
@@ -241,7 +262,9 @@ is_deeply([grep { !exists $en->{"JS.$_"} } sort keys %jsused], [], 'js: all text
 # every error reason the helper and the CGI can produce has a text
 for my $r (qw(invalid_hostname invalid_ip invalid_time invalid_mac invalid_interface invalid_number config_unreadable
               config_invalid_json empty_configuration mkdir_failed write_failed dnsmasq_test_failed dnsmasq_test_failed_other start_failed
-              helper_failed forbidden_characters option_not_allowed forbidden invalid_json save_failed)) {
+              helper_failed forbidden_characters option_not_allowed forbidden invalid_json save_failed internal_error request_failed
+              http_error unexpected_response server_unreachable
+              stop_failed weather4lox_stop_blocked legacy_config_present restart_config_invalid)) {
     ok(exists $en->{"JS.ERR_$r"}, "language: text for reason $r");
 }
 ok(-e "$root/webfrontend/html/dnsmasq.css", 'css exists');
