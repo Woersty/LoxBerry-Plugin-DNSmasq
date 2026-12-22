@@ -1,4 +1,4 @@
-<link rel="stylesheet" href="/plugins/<TMPL_VAR PLUGINDIR>/dnsmasq.css">
+<link rel="stylesheet" href="/plugins/<TMPL_VAR PLUGINDIR>/dnsmasq.css?v=3">
 <div class="dm" id="dm">
 
 <div id="dm_report" class="dm-report" role="status"></div>
@@ -6,13 +6,25 @@
 <TMPL_IF FORM_MAIN>
 <div class="lb-card">
   <h3><TMPL_VAR UI.TITLE_STATUS></h3>
-  <div class="lb-form-row">
-    <span class="lb-form-label"><TMPL_VAR UI.LABEL_SERVICE></span>
-    <span class="lb-form-field"><span id="dm_status" class="dm-badge">...</span></span>
+  <div class="dm-status-grid">
+    <span class="dm-status-label"><TMPL_VAR UI.LABEL_SERVICE></span>
+    <span id="dm_status" class="dm-badge">...</span>
+    <span class="dm-status-label"><TMPL_VAR UI.LABEL_AUTOSTART></span>
+    <span id="dm_autostart">...</span>
+    <span class="dm-status-label"><TMPL_VAR UI.LABEL_PLUGIN_CONFIG></span>
+    <span id="dm_plugin_config">...</span>
+    <span class="dm-status-label"><TMPL_VAR UI.LABEL_LAST_APPLY></span>
+    <span id="dm_last_apply">...</span>
+    <div id="dm_weather4lox" class="lb-form-help hint" hidden></div>
+    <div id="dm_legacy" class="lb-form-help hint" hidden></div>
   </div>
-  <div class="lb-form-row">
-    <label class="lb-form-label" for="f_enabled"><TMPL_VAR UI.LABEL_ENABLED></label>
-    <div class="lb-form-field"><input type="checkbox" id="f_enabled"></div>
+  <div class="lb-actions">
+    <button type="button" class="lb-btn" id="dm_restart" disabled><TMPL_VAR UI.BTN_RESTART></button>
+    <button type="button" class="lb-btn lb-btn-danger" id="dm_stop" disabled><TMPL_VAR UI.BTN_STOP></button>
+  </div>
+  <div class="dm-status-grid">
+    <label class="dm-status-label" for="f_enabled"><TMPL_VAR UI.LABEL_ENABLED></label>
+    <input type="checkbox" id="f_enabled" data-role="none">
     <div class="lb-form-help hint"><TMPL_VAR UI.HELP_ENABLED></div>
   </div>
 </div>
@@ -63,7 +75,7 @@
     <div class="lb-form-field"><input type="checkbox" id="f_dhcp_enabled"></div>
     <div class="lb-form-help hint"><TMPL_VAR UI.HELP_DHCP_ENABLED></div>
   </div>
-  <div id="dm_dhcp_fields">
+  <div id="dm_dhcp_fields" hidden>
     <div class="lb-form-row">
       <label class="lb-form-label" for="f_range_start"><TMPL_VAR UI.LABEL_RANGE_START></label>
       <div class="lb-form-field"><input class="lb-input" type="text" id="f_range_start" placeholder="192.168.1.100" autocomplete="off"></div>
@@ -96,9 +108,9 @@
       <div class="lb-form-help hint"><TMPL_VAR UI.HELP_AUTHORITATIVE></div>
     </div>
     <h4><TMPL_VAR UI.TITLE_STATIC></h4>
-    <div class="lb-table-scroll" style="overflow-x:auto">
-      <table class="lb-table dm-table" id="dm_static">
-        <thead><tr><th><TMPL_VAR UI.COL_MAC></th><th><TMPL_VAR UI.COL_IP></th><th><TMPL_VAR UI.COL_NAME></th><th><TMPL_VAR UI.COL_LEASE></th><th></th></tr></thead>
+    <div class="lb-table-scroll dm-table-scroll">
+      <table class="lb-table dm-table dm-edit-table" id="dm_static">
+        <thead><tr><th scope="col"><TMPL_VAR UI.COL_MAC></th><th scope="col"><TMPL_VAR UI.COL_IP></th><th scope="col"><TMPL_VAR UI.COL_NAME></th><th scope="col"><TMPL_VAR UI.COL_LEASE></th><th></th></tr></thead>
         <tbody></tbody>
       </table>
     </div>
@@ -109,9 +121,9 @@
 <div class="lb-card">
   <h3><TMPL_VAR UI.TITLE_HOSTS></h3>
   <div class="lb-form-help hint"><TMPL_VAR UI.HELP_HOSTS></div>
-  <div class="lb-table-scroll" style="overflow-x:auto">
-    <table class="lb-table dm-table" id="dm_hosts">
-      <thead><tr><th><TMPL_VAR UI.COL_IP></th><th><TMPL_VAR UI.COL_NAMES></th><th></th></tr></thead>
+  <div class="lb-table-scroll dm-table-scroll">
+    <table class="lb-table dm-table dm-edit-table" id="dm_hosts">
+      <thead><tr><th scope="col"><TMPL_VAR UI.COL_IP></th><th scope="col"><TMPL_VAR UI.COL_NAMES></th><th></th></tr></thead>
       <tbody></tbody>
     </table>
   </div>
@@ -124,16 +136,16 @@
   <textarea class="lb-textarea" id="f_extra" rows="6" style="width:100%"></textarea>
 </div>
 
-<div class="lb-actions">
-  <button type="button" class="lb-btn lb-btn-primary" id="dm_save"><TMPL_VAR UI.BTN_SAVE></button>
-  <button type="button" class="lb-btn lb-btn-danger" id="dm_stop"><TMPL_VAR UI.BTN_STOP></button>
+<div class="lb-actions dm-main-actions">
+  <button type="button" class="lb-btn lb-btn-primary" id="dm_save" disabled><TMPL_VAR UI.BTN_SAVE></button>
+  <button type="button" class="lb-btn lb-btn-danger" id="dm_reset" disabled><TMPL_VAR UI.BTN_RESET></button>
 </div>
 </TMPL_IF>
 
 <TMPL_IF FORM_LEASES>
 <div class="lb-card">
   <h3><TMPL_VAR UI.TITLE_LEASES></h3>
-  <div class="lb-table-scroll" style="overflow-x:auto">
+  <div class="lb-table-scroll dm-table-scroll">
     <table class="lb-table dm-table" id="dm_leases">
       <thead><tr><th><TMPL_VAR UI.COL_IP></th><th><TMPL_VAR UI.COL_MAC></th><th><TMPL_VAR UI.COL_NAME></th><th><TMPL_VAR UI.COL_EXPIRES></th></tr></thead>
       <tbody></tbody>
@@ -147,7 +159,7 @@
 <TMPL_IF FORM_LOG>
 <div class="lb-card">
   <h3><TMPL_VAR UI.TITLE_LOG></h3>
-  <TMPL_VAR LOGLIST>
+  <div class="dm-table-scroll"><TMPL_VAR LOGLIST></div>
 </div>
 </TMPL_IF>
 
@@ -158,4 +170,4 @@ var DM_I18N = <TMPL_VAR I18N_JSON>;
 var DM_FORM = "<TMPL_VAR FORM_NAME>";
 var DM_URL = "index.cgi";
 </script>
-<script src="/plugins/<TMPL_VAR PLUGINDIR>/dnsmasq.js"></script>
+<script src="/plugins/<TMPL_VAR PLUGINDIR>/dnsmasq.js?v=4"></script>

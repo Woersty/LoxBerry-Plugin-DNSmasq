@@ -1,28 +1,65 @@
 /* DNSmasq plugin: small additions to the LoxBerry design. Colors and spacing come
    from the design tokens; the fallbacks are used on old LoxBerry versions without DS. */
-.dm { max-width: 60rem; margin: 0 auto; }
+.dm { width: 100%; min-width: 0; max-width: 60rem; margin: 0 auto; }
 .dm * { box-sizing: border-box; }
 .dm .lb-card { padding: 1rem; margin: 0 0 1rem 0; border: 1px solid var(--lb-card-border, #ddd); border-radius: 8px; background: var(--lb-card-bg, #fff); }
 .dm h3 { margin: 0 0 .75rem 0; }
-.dm .lb-form-row { display: flex; flex-wrap: wrap; gap: .25rem .75rem; align-items: center; margin: .5rem 0; }
-.dm .lb-form-label { flex: 0 0 11rem; }
-.dm .lb-form-field { flex: 1 1 14rem; }
+.dm .lb-form-row { display: grid; grid-template-columns: minmax(0, max-content) minmax(0, 1fr); gap: .375rem .75rem; align-items: center; margin: .5rem 0; }
+.dm .lb-form-label { flex: none; width: auto; min-width: 0; margin: 0; text-align: left; }
+.dm .lb-form-field { flex: none; width: auto; min-width: 0; }
 .dm .lb-input, .dm .lb-select, .dm .lb-textarea { width: 100%; padding: .4rem; }
 .dm .lb-textarea { font-family: monospace; min-height: 5rem; }
-.dm .lb-form-help { flex: 1 1 100%; font-size: .85em; opacity: .75; }
+.dm .lb-form-help { grid-column: 1 / -1; flex: none; margin: 0; padding: 0; font-size: .85em; opacity: .75; }
 .dm .lb-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: 1rem; }
 .dm .lb-btn { padding: .5rem 1rem; cursor: pointer; }
+.dm-status-grid {
+  display: grid;
+  grid-template-columns: minmax(0, max-content) minmax(0, 1fr);
+  align-items: center;
+  justify-items: start;
+  gap: .375rem .75rem;
+  overflow-wrap: anywhere;
+}
+.dm-status-label { color: var(--lb-text-secondary, inherit); font-weight: 600; }
+.dm .dm-status-grid #f_enabled { margin: 0; }
+.dm .dm-status-grid .lb-form-help { grid-column: 1 / -1; margin: 0; padding: 0; }
 .dm-badge { display: inline-block; padding: .15rem .6rem; border-radius: 1rem; font-weight: bold; color: #fff; background: #888; }
 .dm-badge.on { background: #2e7d32; }
 .dm-badge.off { background: #c62828; }
 .dm-checks { display: flex; flex-wrap: wrap; gap: .25rem 1.5rem; }
+.dm .dm-table-scroll { max-width: 100%; overflow-x: auto; }
 .dm-table { width: 100%; border-collapse: collapse; }
 .dm-table th, .dm-table td { padding: .3rem .4rem; text-align: left; border-bottom: 1px solid var(--lb-card-border, #ddd); }
 .dm-table .lb-input { min-width: 6rem; }
-.dm-report { display: none; margin-bottom: 1rem; padding: .75rem 1rem; border-radius: 8px; border: 1px solid #aaa; }
+.dm-cell-label { position: relative; display: block; }
+.dm-cell-caption { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.dm-report { display: none; margin-bottom: 1rem; padding: .75rem 1rem; border-radius: 8px; border: 1px solid #aaa; overflow-wrap: anywhere; }
 .dm-report.ok { display: block; border-color: #2e7d32; }
 .dm-report.warn { display: block; border-color: #ef6c00; }
 .dm-report.err { display: block; border-color: #c62828; }
 .dm-report ul { margin: .25rem 0 0 1.2rem; padding: 0; }
 .dm-field-error { outline: 2px solid #c62828; }
-@media (max-width: 600px) { .dm .lb-form-label { flex-basis: 100%; } }
+@media (max-width: 600px) {
+  .dm .lb-card { padding: .75rem; }
+  .dm .lb-form-row { display: grid; grid-template-columns: minmax(0, 1fr); gap: .375rem; }
+  .dm .lb-form-label { text-align: start; }
+  .dm .dm-checks { display: grid; gap: .375rem; }
+  .dm .lb-actions { display: grid; grid-template-columns: minmax(0, 1fr); gap: .5rem; }
+  .dm .lb-btn { min-height: 44px; }
+  .dm .dm-main-actions .lb-btn { width: 100%; margin: 0; white-space: normal; }
+  .dm .lb-input, .dm .lb-textarea { font-size: 16px; }
+  .dm .dm-edit-table { display: block; }
+  .dm .dm-edit-table thead { display: none; }
+  .dm .dm-edit-table tbody { display: grid; gap: .5rem; }
+  .dm .dm-edit-table tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    padding: .5rem;
+    border: 1px solid var(--lb-card-border, #ddd);
+    border-radius: 6px;
+  }
+  .dm .dm-edit-table td { display: block; border: 0; }
+  .dm .dm-edit-table td:last-child { justify-self: end; }
+  .dm .dm-edit-table .lb-input { min-width: 0; }
+  .dm .dm-cell-caption { position: static; display: block; width: auto; height: auto; clip-path: none; white-space: normal; }
+}

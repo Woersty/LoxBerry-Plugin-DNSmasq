@@ -1,8 +1,10 @@
-/* DNSmasq plugin UI. Talks to index.cgi (action=load|save|leases|status). */
+/* DNSmasq plugin UI. Talks to index.cgi. */
 (function () {
   "use strict";
   var T = window.DM_I18N || {};
   var cfg = null;
+  var status = null;
+  var busy = true;
   function $(id) { return document.getElementById(id); }
   function tr(key, fallback) { return T[key] !== undefined ? T[key] : (fallback || key); }
   function lines(v) { return String(v || "").split(/[\n,;]+/).map(function (s) { return s.trim(); }).filter(Boolean); }
@@ -12,9 +14,26 @@
     var opt = { method: body ? "POST" : "GET", credentials: "same-origin", headers: { "X-Requested-With": "XMLHttpRequest" } };
     if (body) { opt.headers["Content-Type"] = "application/json"; opt.body = JSON.stringify(body); }
     return fetch(window.DM_URL + "?action=" + action + "&_=" + Date.now(), opt).then(function (r) {
-      return r.json();
+      return r.json().catch(function () { return null; }).then(function (data) {
+        if (data && data.error === "internal_error") { throw new Error("internal_error"); }
+        if (!r.ok) {
+          var e = new Error("http_error");
+          e.status = r.status;
+          throw e;
+        }
+        if (!data || typeof data !== "object" || Array.isArray(data)) { throw new Error("unexpected_response"); }
+        if (data.error) { throw new Error("request_failed"); }
+        return data;
+      });
+    }, function () {
+      throw new Error("server_unreachable");
     });
   }
+
+  function requestReason(e) {
+    return ["internal_error", "http_error", "unexpected_response", "server_unreachable"].indexOf(e.message) >= 0 ? e.message : "request_failed";
+  }
+  function requestError(e) { return tr("ERR_" + requestReason(e)) + (e.status ? " (HTTP " + e.status + ")" : ""); }
 
   function el(tag, attrs, text) {
     var e = document.createElement(tag);
@@ -24,7 +43,7 @@
   }
 
   /* ---- Report (errors, rejected lines, messages) ---- */
-  function showReport(r, okText) {
+  function showReport(r, okText, errorText) {
     var box = $("dm_report");
     if (!box) { return; }
     box.innerHTML = "";
@@ -32,7 +51,7 @@
     var errors = r.errors || [], rejected = r.rejected || [], msgs = r.messages || [];
     var cls = errors.length ? "err" : (rejected.length || msgs.indexOf("other_dhcp_server") >= 0 ? "warn" : "ok");
     box.className = "dm-report " + cls;
-    box.appendChild(el("strong", {}, errors.length ? tr("REPORT_FAILED") : (okText || tr("REPORT_OK"))));
+    box.appendChild(el("strong", {}, errors.length ? (errorText || tr("REPORT_FAILED")) : (okText || tr("REPORT_OK"))));
     var ul = el("ul");
     errors.forEach(function (e) {
       var t = tr("ERR_" + e.reason, e.reason) + (e.field ? " [" + e.field + "]" : "") + (e.value ? ": " + e.value : "");
@@ -42,24 +61,30 @@
       var t = tr("REJECTED_LINE") + " " + x.line + ": " + x.text + " (" + tr("ERR_" + x.reason, x.reason) + ")";
       ul.appendChild(el("li", {}, t));
     });
-    msgs.forEach(function (m) { if (m === "other_dhcp_server") { ul.appendChild(el("li", {}, tr("MSG_other_dhcp_server"))); } });
+    msgs.forEach(function (m) {
+      if (m === "other_dhcp_server") { ul.appendChild(el("li", {}, tr("MSG_" + m))); }
+    });
     if (ul.childNodes.length) { box.appendChild(ul); }
     box.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
 
   /* ---- Dynamic tables ---- */
   function addRow(tableId, cols, values) {
-    var tb = $(tableId).tBodies[0];
+    var table = $(tableId);
+    var tb = table.tBodies[0];
     var tr_ = el("tr");
     cols.forEach(function (c, i) {
       var td = el("td");
       var inp = el("input", { type: "text", "class": "lb-input", "data-col": c, autocomplete: "off" });
       inp.value = (values && values[c]) || "";
-      td.appendChild(inp);
+      var label = el("label", { "class": "dm-cell-label" });
+      label.appendChild(el("span", { "class": "dm-cell-caption" }, table.tHead.rows[0].cells[i].textContent));
+      label.appendChild(inp);
+      td.appendChild(label);
       tr_.appendChild(td);
     });
     var td = el("td");
-    var b = el("button", { type: "button", "class": "lb-btn lb-btn-sm", title: tr("BTN_REMOVE") }, "\u2715");
+    var b = el("button", { type: "button", "class": "lb-btn lb-btn-sm", "aria-label": tr("BTN_REMOVE"), title: tr("BTN_REMOVE") }, "\u2715");
     b.addEventListener("click", function () { tb.removeChild(tr_); });
     td.appendChild(b);
     tr_.appendChild(td);
@@ -126,26 +151,61 @@
     c.EXTRA = $("f_extra").value;
     return c;
   }
-  function toggleDhcp() { $("dm_dhcp_fields").style.display = $("f_dhcp_enabled").checked ? "" : "none"; }
+  function toggleDhcp() { $("dm_dhcp_fields").hidden = !$("f_dhcp_enabled").checked; }
 
   /* ---- Status ---- */
+  var statusRequest = 0;
   function refreshStatus() {
-    call("status").then(function (s) {
+    var request = ++statusRequest;
+    return call("status").then(function (s) {
+      if (request !== statusRequest) { return; }
+      status = s;
       var b = $("dm_status");
-      if (!b) { return; }
       b.className = "dm-badge " + (s.active ? "on" : "off");
       b.textContent = s.active ? tr("STATUS_RUNNING") : tr("STATUS_STOPPED");
-    }).catch(function () {});
+      $("dm_autostart").textContent = tr("AUTOSTART_" + s.autostart, s.autostart || tr("STATUS_UNKNOWN"));
+      $("dm_plugin_config").textContent = tr(s.legacy_config ? "CONFIG_LEGACY" : s.plugin_config ? "CONFIG_INSTALLED" : "CONFIG_ABSENT");
+      $("dm_last_apply").textContent = s.last_apply ?
+        tr(s.last_apply.ok ? "REPORT_OK" : "LAST_APPLY_FAILED") + " · " + new Date(s.last_apply.time * 1000).toLocaleString() : "—";
+      $("dm_weather4lox").textContent = tr("ERR_weather4lox_stop_blocked");
+      $("dm_weather4lox").hidden = !s.weather4lox;
+      $("dm_legacy").textContent = tr("ERR_legacy_config_present");
+      $("dm_legacy").hidden = !s.legacy_config;
+      updateButtons();
+    }).catch(function (e) {
+      if (request !== statusRequest) { return; }
+      status = null;
+      var b = $("dm_status");
+      b.className = "dm-badge";
+      b.textContent = requestError(e);
+      ["dm_autostart", "dm_plugin_config", "dm_last_apply"].forEach(function (id) { $(id).textContent = "—"; });
+      $("dm_weather4lox").hidden = $("dm_legacy").hidden = true;
+      updateButtons();
+    });
   }
 
-  function busy(on) {
-    ["dm_save", "dm_stop"].forEach(function (id) { if ($(id)) { $(id).disabled = on; } });
+  function updateButtons() {
+    $("dm_save").disabled = $("dm_reset").disabled = busy || !cfg;
+    $("dm_stop").disabled = busy || !status || !status.active || status.weather4lox;
+    $("dm_restart").disabled = busy || !status || status.legacy_config;
+    if (status) { $("dm_restart").textContent = tr(status.active ? "BTN_RESTART" : "BTN_START"); }
   }
-  function run(promise, okText) {
-    busy(true);
-    return promise.then(function (r) { showReport(r.report || r, okText); refreshStatus(); })
-      .catch(function () { showReport({ errors: [{ reason: "request_failed" }] }); })
-      .then(function () { busy(false); });
+  function run(action, body, okText, errorText) {
+    busy = true;
+    updateButtons();
+    return call(action, body).then(function (r) {
+      if (!r.report) { throw new Error("unexpected_response"); }
+      if (r.config) {
+        cfg = r.config;
+        if (action === "reset") { toForm(cfg); }
+      }
+      showReport(r.report, okText, errorText);
+    })
+      .catch(function (e) {
+        showReport({ errors: [{ reason: requestReason(e), value: e.status ? "HTTP " + e.status : "" }] }, null, tr("REPORT_UNCONFIRMED"));
+      })
+      .then(refreshStatus)
+      .then(function () { busy = false; updateButtons(); });
   }
 
   /* ---- Leases ---- */
@@ -163,7 +223,7 @@
         tb.appendChild(row);
       });
       $("dm_leases_info").textContent = list.length + " " + tr("LEASES_FOUND") + (d.available ? "" : " (" + tr("LEASES_UNAVAILABLE") + ")");
-    }).catch(function () { $("dm_leases_info").textContent = tr("ERR_request_failed"); });
+    }).catch(function (e) { $("dm_leases_info").textContent = requestError(e); });
   }
 
   /* ---- Start ---- */
@@ -179,16 +239,32 @@
       cfg = d.config;
       toForm(cfg);
       if (d.report && ((d.report.rejected || []).length || (d.report.errors || []).length)) { showReport(d.report, tr("REPORT_LAST")); }
-      if (d.migrated) { showReport({ messages: [] }, tr("MSG_MIGRATED")); }
+      else if (d.migrated) { showReport({ messages: [] }, tr("MSG_MIGRATED")); }
+    }).catch(function (e) {
+      var box = $("dm_report");
+      box.className = "dm-report err";
+      box.textContent = requestError(e);
+    }).then(function () {
+      busy = false;
+      updateButtons();
     });
     refreshStatus();
     setInterval(refreshStatus, 15000);
     $("f_dhcp_enabled").addEventListener("change", toggleDhcp);
     $("dm_add_static").addEventListener("click", function () { addRow("dm_static", STATIC_COLS); });
     $("dm_add_host").addEventListener("click", function () { addRow("dm_hosts", HOST_COLS); });
-    $("dm_save").addEventListener("click", function () { run(call("save", { config: fromForm() }), tr("REPORT_SAVED")); });
+    $("dm_save").addEventListener("click", function () {
+      var config = fromForm();
+      run("save", { config: config }, tr(config.MAIN.enabled ? "REPORT_SAVED" : "REPORT_DEACTIVATED"));
+    });
     $("dm_stop").addEventListener("click", function () {
-      if (window.confirm(tr("CONFIRM_STOP"))) { $("f_enabled").checked = false; run(call("save", { config: fromForm() }), tr("REPORT_STOPPED")); }
+      if (window.confirm(tr("CONFIRM_STOP"))) { run("stop", {}, tr("REPORT_STOPPED"), tr("REPORT_SERVICE_FAILED")); }
+    });
+    $("dm_restart").addEventListener("click", function () {
+      run("restart", {}, tr(status.active ? "REPORT_RESTARTED" : "REPORT_STARTED"), tr("REPORT_SERVICE_FAILED"));
+    });
+    $("dm_reset").addEventListener("click", function () {
+      if (window.confirm(tr("CONFIRM_RESET"))) { run("reset", {}, tr("REPORT_RESET")); }
     });
   }
   if (document.readyState === "loading") { document.addEventListener("DOMContentLoaded", init); } else { init(); }

@@ -13,8 +13,8 @@
 #
 # LoxBerry starts plugin daemons as root at boot. This script therefore does NOT
 # execute or read anything the "loxberry" user can modify. The root-owned helper
-# reads the plugin configuration (as user loxberry), checks it, writes the
-# dnsmasq configuration and starts or stops dnsmasq (see sbin/dnsmasq-root).
+# reads the plugin configuration (as user loxberry) and installs or withdraws
+# the generated settings without changing systemd autostart (see sbin/dnsmasq-root).
 # Messages go to the system log, not to a loxberry-writable file.
 
 HELPER="REPLACELBHOMEDIR/sbin/plugins/dnsmasq/dnsmasq-root"

@@ -2,7 +2,7 @@
 # LoxBerry DNSmasq plugin - web interface (runs as user loxberry)
 #
 # The page itself is static HTML (templates/settings.html + html/dnsmasq.js). Data
-# goes through this script (?action=load|save|status|leases). Everything that needs
+# goes through this script (?action=load|save|reset|status|leases|restart|stop). Everything that needs
 # root is done by the root-owned helper via sudo, which checks the configuration.
 use strict;
 use warnings;
@@ -17,7 +17,7 @@ use DNSmasqPlugin;
 
 our (%L, %navbar);
 my $q          = CGI->new;
-my $action     = defined $q->param('action') ? $q->param('action') : '';
+my $action     = $q->url_param('action') // '';
 my $helper     = "$lbhomedir/sbin/plugins/dnsmasq/dnsmasq-root";
 my $leasefile  = "/var/lib/dnsmasq-loxberry/dnsmasq.leases";
 my $statusfile = "/var/lib/dnsmasq-loxberry/status.json";
@@ -30,11 +30,15 @@ my $json       = JSON::PP->new->canonical;
 # AJAX actions (JSON)
 ##########################################################################
 if ($action ne '') {
-	my $log = LoxBerry::Log->new(name => 'DNSmasq', addtime => 1, append => 1);
-	my $reply = eval { handle_action($log) };
-	$reply = { error => "internal_error" } unless ref $reply;
-	print $q->header(-type => 'application/json', -charset => 'utf-8', -cache_control => 'no-store');
-	print $json->encode($reply);
+	my $body = eval { $json->encode(handle_action()) };
+	my %status;
+	if ($@) {
+		warn "DNSmasq CGI ($action): $@";
+		$body = '{"error":"internal_error"}';
+		$status{-status} = '500 Internal Server Error';
+	}
+	print $q->header(-type => 'application/json', -charset => 'utf-8', -cache_control => 'no-store', %status);
+	print $body;
 	exit;
 }
 
@@ -96,7 +100,7 @@ exit;
 # Runs the root helper via sudo (list form, no shell). Returns the report hashref.
 sub run_helper {
 	my ($cmd, $log) = @_;
-	return { ok => 0, errors => [{ field => 'system', reason => 'invalid_command' }] } unless $cmd =~ /^(?:check|apply|stop)$/;
+	return { ok => 0, errors => [{ field => 'system', reason => 'invalid_command' }] } unless $cmd =~ /\A(?:check|apply|deactivate|restart|stop)\z/;
 	my $pid = open(my $ph, "-|");
 	return { ok => 0, errors => [{ field => 'system', reason => 'fork_failed' }] } unless defined $pid;
 	if ($pid == 0) {
@@ -107,7 +111,7 @@ sub run_helper {
 	close($ph);
 	my $report = eval { $json->decode(defined $out ? (split /\n/, $out)[-1] // '{}' : '{}') };
 	if (ref $report ne 'HASH') {
-		$log->LOGERR($L{'LOG.HELPER_FAILED'} . " (" . ($out // '') . ")") if $log;
+		$log->ERR($L{'LOG.HELPER_FAILED'} . " (" . ($out // '') . ")") if $log;
 		return { ok => 0, errors => [{ field => 'system', reason => 'helper_failed', value => substr($out // '', 0, 200) }] };
 	}
 	return $report;
@@ -116,22 +120,37 @@ sub run_helper {
 sub log_report {
 	my ($log, $report) = @_;
 	for my $e (@{ $report->{errors} || [] }) {
-		$log->LOGERR($L{'LOG.CONFIG_ERROR'} . " " . ($e->{field} // '') . ": " . ($e->{reason} // '') . (defined $e->{value} ? " (" . $e->{value} . ")" : ''));
+		$log->ERR($L{'LOG.CONFIG_ERROR'} . " " . ($e->{field} // '') . ": " . ($e->{reason} // '') . (defined $e->{value} ? " (" . $e->{value} . ")" : ''));
 	}
 	for my $r (@{ $report->{rejected} || [] }) {
-		$log->LOGWARN($L{'LOG.LINE_REJECTED'} . " " . $r->{line} . ": " . ($r->{text} // ''));
+		$log->WARN($L{'LOG.LINE_REJECTED'} . " " . $r->{line} . ": " . ($r->{text} // ''));
 	}
-	$log->LOGOK($L{'LOG.APPLY_OK'}) if $report->{ok};
+	$log->OK($L{'LOG.APPLY_OK'}) if $report->{ok};
 }
 
 sub service_active { return system("/bin/systemctl", "is-active", "--quiet", "dnsmasq") == 0 ? 1 : 0; }
 
+sub service_autostart {
+	open(my $fh, '-|', '/bin/systemctl', 'show', '-p', 'UnitFileState', '--value', 'dnsmasq') or return '';
+	my $state = <$fh> // '';
+	close($fh) or return '';
+	chomp $state;
+	return $state;
+}
+
 sub handle_action {
-	my ($log) = @_;
 	my $cfg = DNSmasqPlugin::load($lbpconfigdir);
 
 	if ($action eq 'status') {
-		return { active => service_active() ? JSON::PP::true : JSON::PP::false, enabled => $cfg->{MAIN}{enabled} ? JSON::PP::true : JSON::PP::false };
+		return {
+			active => service_active() ? JSON::PP::true : JSON::PP::false,
+			enabled => $cfg->{MAIN}{enabled} ? JSON::PP::true : JSON::PP::false,
+			autostart => service_autostart(),
+			plugin_config => -f '/etc/dnsmasq.d/loxberry-dnsmasq.conf' ? JSON::PP::true : JSON::PP::false,
+			legacy_config => -l '/etc/dnsmasq.d/dnsmasq_plugin.conf' ? JSON::PP::true : JSON::PP::false,
+			weather4lox => -f '/etc/dnsmasq.d/weather4lox.conf' ? JSON::PP::true : JSON::PP::false,
+			last_apply => last_apply(),
+		};
 	}
 
 	if ($action eq 'load') {
@@ -155,34 +174,48 @@ sub handle_action {
 			}
 			close $fh;
 		}
-		$log->LOGDEB(scalar(@leases) . " " . $L{'LOG.LEASES_FOUND'}) if $log->loglevel() >= 7;
 		return { leases => \@leases, available => $available ? JSON::PP::true : JSON::PP::false,
 		         sort_by_ip => $cfg->{MAIN}{sort_by_ip} ? JSON::PP::true : JSON::PP::false };
 	}
 
-	if ($action eq 'save') {
+	if ($action =~ /\A(?:save|reset|restart|stop)\z/) {
 		# Only POST with the header set by our JavaScript (simple protection against cross-site requests)
 		return { report => { ok => 0, errors => [{ field => 'request', reason => 'forbidden' }] } }
 			unless ($ENV{REQUEST_METHOD} // '') eq 'POST' && ($ENV{HTTP_X_REQUESTED_WITH} // '') eq 'XMLHttpRequest';
-		my $body = $q->param('POSTDATA');
-		my $req = eval { $json->decode($body // '') };
-		return { report => { ok => 0, errors => [{ field => 'request', reason => 'invalid_json' }] } }
-			unless ref $req eq 'HASH' && ref $req->{config} eq 'HASH';
-		my $new = DNSmasqPlugin::merge_defaults($req->{config}, DNSmasqPlugin::defaults());
+		return { report => run_helper($action, undef) } if $action eq 'restart' || $action eq 'stop';
+
+		my $new = DNSmasqPlugin::defaults();
+		if ($action eq 'save') {
+			my $body = $q->param('POSTDATA');
+			my $req = eval { $json->decode($body // '') };
+			return { report => { ok => 0, errors => [{ field => 'request', reason => 'invalid_json' }] } }
+				unless ref $req eq 'HASH' && ref $req->{config} eq 'HASH';
+			$new = DNSmasqPlugin::merge_defaults($req->{config}, $new);
+		}
 		delete $new->{MAIN}{migrated_from} unless defined $cfg->{MAIN}{migrated_from};
+		my $log = LoxBerry::Log->new(name => 'DNSmasq', addtime => 1, append => 1);
 		$log->LOGSTART($L{'LOG.SAVE_START'});
 		unless (DNSmasqPlugin::save($lbpconfigdir, $new)) {
-			$log->LOGERR($L{'LOG.SAVE_FAILED'});
+			$log->ERR($L{'LOG.SAVE_FAILED'});
 			$log->LOGEND();
 			return { report => { ok => 0, errors => [{ field => 'config', reason => 'save_failed' }] } };
 		}
-		$log->LOGINF($L{'LOG.SAVED'});
+		$log->INF($L{'LOG.SAVED'});
 		my $enabled = $new->{MAIN}{enabled} ? 1 : 0;
-		$log->LOGINF($enabled ? $L{'LOG.APPLYING'} : $L{'LOG.STOPPING'});
-		my $report = run_helper($enabled ? 'apply' : 'stop', $log);
+		$log->INF($enabled ? $L{'LOG.APPLYING'} : $L{'LOG.DEACTIVATING'});
+		my $report = run_helper($enabled ? 'apply' : 'deactivate', $log);
 		log_report($log, $report);
 		$log->LOGEND();
-		return { report => $report };
+		return { report => $report, config => $new };
+	}
+
+	sub last_apply {
+		open(my $fh, '<', $statusfile) or return undef;
+		my $raw = do { local $/; <$fh> };
+		close($fh);
+		my $r = eval { $json->decode($raw // '') };
+		return undef unless ref $r eq 'HASH' && ($r->{command} // '') =~ /\A(?:apply|deactivate|boot)\z/ && $r->{time};
+		return { time => $r->{time}, ok => $r->{ok} ? JSON::PP::true : JSON::PP::false };
 	}
 
 	return { error => 'unknown_action' };
