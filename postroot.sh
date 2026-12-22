@@ -42,4 +42,8 @@ done
 # settings on the next boot or when the user explicitly saves them.
 "$HELPER_DIR/dnsmasq-root" legacy || exit 2
 
+# The control server of plugin versions before 2026.12.20 ran as root and is not
+# used anymore. Stop only that process; dnsmasq itself keeps running.
+/usr/bin/pkill -f "dnsmasq/bin/server_control.pl" > /dev/null 2>&1
+
 exit 0

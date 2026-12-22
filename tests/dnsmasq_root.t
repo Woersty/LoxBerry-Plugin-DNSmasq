@@ -239,6 +239,27 @@ like($cgi, qr{HTTP_X_REQUESTED_WITH}, 'cgi: save needs POST and the request head
 like($cgi, qr/\$q->url_param\('action'\)/, 'cgi: routes JSON POSTs by the query string');
 unlike($cgi, qr/\$log->LOG(?!START\b|END\b)\w+/, 'cgi: uses LoxBerry logging methods, not procedural LOG helpers');
 
+# --- postroot.sh on upgrade: old control server is stopped, dnsmasq is left running -----------
+SKIP: {
+    skip 'needs Linux with bash', 4 unless $^O eq 'linux';
+    my $t = tempdir(CLEANUP => 1);
+    mkdir "$t/$_" for qw(bin home pkg pkg/sbin);
+    my $stub = sub { open(my $o, '>', "$t/bin/$_[0]") or die; print $o "#!/bin/sh\n$_[1]\n"; close $o; chmod 0755, "$t/bin/$_[0]"; };
+    $stub->('dpkg-query', "printf installed");
+    # "install -d" creates nothing below the real system; the helper copy is a logging stub
+    $stub->('install', "for a; do last=\$a; done\ncase \"\$*\" in *\" -d \"*|-d\\ *) mkdir -p \"\$last\";; *) printf '#!/bin/sh\\necho helper \$* >> $t/calls\\n' > \"\$last\"; chmod 755 \"\$last\";; esac");
+    $stub->($_, "echo $_ \"\$*\" >> $t/calls") for qw(pkill systemctl service apt-get);
+    (my $script = read_file("$root/postroot.sh")) =~ s{/usr/bin/pkill}{pkill}g;
+    open(my $o, '>', "$t/postroot.sh") or die; print $o $script; close $o;
+    open($o, '>', "$t/pkg/sbin/dnsmasq-root") or die; close $o;
+    system("PATH='$t/bin':\"\$PATH\" bash '$t/postroot.sh' x dnsmasq dnsmasq 1 '$t/home' '$t/pkg' >/dev/null 2>&1");
+    is($? >> 8, 0, 'postroot: runs through');
+    my $calls = -f "$t/calls" ? read_file("$t/calls") : '';
+    like($calls, qr{^pkill -f dnsmasq/bin/server_control\.pl$}m, 'postroot: old control server is stopped');
+    like($calls, qr{^helper legacy$}m, 'postroot: only the legacy cleanup of the helper is run');
+    unlike($calls, qr{^(?:systemctl|service|apt-get)|helper (?:apply|boot|restart|stop|deactivate)}m, 'postroot: dnsmasq is not restarted or stopped');
+}
+
 # --- Templates and language files ------------------------------------------------------------
 sub lang_keys {
     my ($f) = @_;
