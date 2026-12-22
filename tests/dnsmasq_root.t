@@ -122,6 +122,122 @@ for my $line (@{ $b->{lines} }) { unlike($line, qr/script|conf-file|conf-dir/, "
     ok(!(grep { $_ eq 'dhcp_probe_unavailable' } @{ $r->{messages} }), 'nmap missing without DHCP: no notice');
 }
 
+# --- Upgrade ("legacy"): install the settings before the old init script block is removed ------
+SKIP: {
+    skip 'needs Linux', 17 unless $^O eq 'linux';
+    my $d = tempdir(CLEANUP => 1);
+    my $c = "$d/dnsmasq.d";
+    local %main::P = (%main::P, confdir => $c, conffile => "$c/loxberry-dnsmasq.conf",
+        hostsdir => "$d/h", hostsfile => "$d/h/hosts", statedir => "$d/s", leasefile => "$d/s/l", status => "$d/s/st",
+        initsrv => "$d/init", maincfg => "$d/dnsmasq.conf", defaults => "$d/default", systemd_helper => "$d/systemd-helper");
+    mkdir $c or die;
+    my $write = sub { my ($p, $t) = @_; open(my $o, '>', $p) or die "$p: $!"; print $o $t; close $o; };
+    # fake dnsmasq: fails for a "bad" file of others, for a bad own file, or if both do not fit together
+    my $bin = tempdir(CLEANUP => 1);
+    $write->("$bin/dnsmasq", <<"SH");
+#!/bin/sh
+own='$c/loxberry-dnsmasq.conf'
+case "\$*" in
+*--conf-dir=*) [ -e '$c/zz-bad.conf' ] && exit 1
+    [ -e '$c/zz-conflict.conf' ] && [ -e "\$own" ] && exit 1 ;;
+*--conf-file=*) grep -q '^cache-size=666' "\$own" && exit 1 ;;
+esac
+grep -qs '^cache-size=666' "\$own" && exit 1
+exit 0
+SH
+    chmod 0755, "$bin/dnsmasq";
+    local $ENV{PATH} = "$bin:$ENV{PATH}";
+
+    my $block = "#!/bin/sh\n#### Start LoxBerry-Plugin DNSmasq\nDNSMASQ_OPTS=--conf-file=/x\n#### End LoxBerry-Plugin DNSmasq\necho rest\n";
+    my $on = JSON::PP->new->decode(JSON::PP->new->encode($cfg));
+    $on->{MAIN}{enabled} = JSON::PP::true;
+    $on->{EXTRA} = '';
+    my ($json, @service, $r);
+    no warnings qw(redefine once);
+    local *main::read_as_lbuser = sub { return $json };
+    local *main::restart_dnsmasq = sub { push @service, 'restart'; 1 };
+    local *main::stop_dnsmasq = sub { push @service, 'stop'; 1 };
+    local *main::active_dnsmasq = sub { 1 };
+    local *main::have_nmap = sub { push @service, 'nmap'; 1 };
+
+    # state: exit status of the report, messages, error reasons, files, block, service/nmap calls
+    my $run = sub {
+        my (%o) = @_;
+        unlink glob("$c/*"), $main::P{hostsfile}, $main::P{systemd_helper};
+        $write->($main::P{initsrv}, exists $o{init} ? $o{init} : $block);
+        my $data = JSON::PP->new->decode(JSON::PP->new->encode($on));
+        $o{change}->($data) if $o{change};
+        $json = exists $o{json} ? $o{json} : JSON::PP->new->encode($data);
+        $o{files}->() if $o{files};
+        @service = ();
+        $r = eval { main::cmd_legacy('unused') };
+        return 'no cmd_legacy' unless $r;
+        return join ' | ', "ok=$r->{ok}", "@{ $r->{messages} }", join(' ', map { $_->{reason} } @{ $r->{errors} }),
+            (-e $main::P{conffile} ? 'conf' : 'noconf'),
+            (read_file($main::P{initsrv}) =~ /LoxBerry-Plugin/ ? 'block' : 'noblock'), "@service";
+    };
+    my $taken = 'ok=1 | settings_installed legacy_done |  | conf | noblock | ';
+
+    is($run->(), $taken, 'upgrade, init script in use: installed, block removed, no restart/stop/nmap');
+    like(-e $main::P{conffile} ? read_file($main::P{conffile}) . read_file($main::P{hostsfile}) : '',
+        qr/^dhcp-range=.*^192\.168\.1\.10 nas/ms, 'upgrade: DHCP and hosts are in the installed files');
+    {
+        my $seen;
+        my $real = \&main::write_atomic;
+        local *main::write_atomic = sub { $seen = -e $main::P{conffile} if $_[0] eq $main::P{initsrv}; return $real->(@_) };
+        is($run->() . ' | ' . ($seen ? 'conf first' : 'block first'), "$taken | conf first", 'upgrade: block removed only after the files are written');
+    }
+    is($run->(change => sub { $_[0]{MAIN}{enabled} = JSON::PP::false }), 'ok=1 | legacy_done |  | noconf | noblock | ',
+        'upgrade, plugin disabled: nothing installed, block removed');
+    is($run->(files => sub { $write->($main::P{systemd_helper}, '') }), 'ok=1 | legacy_done |  | noconf | noblock | ',
+        'upgrade, Debian 12+ (block not in use): nothing installed, so no restart activates DHCP');
+    is($run->(init => "#!/bin/sh\necho rest\n"), 'ok=1 | legacy_done |  | noconf | noblock | ', 'no old block (new install): nothing installed');
+    for my $case ([ 'unchanged', "old\n", "old\n" ], [ 'changed settings', "other\n", "other\n" ]) {
+        my $res = $run->(init => "#!/bin/sh\n", files => sub { $write->($main::P{conffile}, $case->[1]) });
+        is($res . ' | ' . read_file($main::P{conffile}), "ok=1 | legacy_done |  | conf | noblock |  | $case->[2]",
+            "update of a new version ($case->[0]): installed file not touched");
+    }
+    is($run->(change => sub { $_[0]{DHCP}{range_start} = 'x' }), 'ok=0 | legacy_done | invalid_ip | noconf | noblock | ',
+        'upgrade, invalid settings: reported, nothing installed, block removed');
+    is($run->(json => undef), 'ok=0 | legacy_done | config_unreadable | noconf | noblock | ', 'upgrade, settings unreadable: reported');
+    is($run->(change => sub { $_[0]{DNS}{cache_size} = '666' }), 'ok=0 | previous_restored legacy_done | dnsmasq_test_failed | noconf | noblock | ',
+        'upgrade, dnsmasq rejects the new file: withdrawn, block removed');
+    is($run->(files => sub { $write->("$c/zz-bad.conf", "x\n") }),
+        'ok=0 | settings_installed legacy_done | dnsmasq_test_failed_other | conf | noblock | ',
+        'upgrade, broken file of others: reported, own tested file stays');
+    is($run->(files => sub { $write->("$c/zz-conflict.conf", "x\n") }),
+        'ok=0 | previous_restored legacy_done | dnsmasq_test_failed_other | noconf | noblock | ',
+        'upgrade, own file does not fit a file of others: withdrawn, dnsmasq can still start');
+    is($run->(change => sub { $_[0]{EXTRA} = "dhcp-script=/x\n" }), 'ok=1 | settings_installed lines_rejected legacy_done |  | conf | noblock | ',
+        'upgrade: rejected advanced line is announced');
+    my $target = "$d/old.cfg";
+    $write->($target, "no-hosts\n");
+    my $link = "$c/dnsmasq_plugin.conf";
+    is($run->(files => sub { symlink($target, $link) or die }) . (-l $link ? ' link' : ' nolink') . (-f $target ? ' target' : ''),
+        "$taken nolink target", 'upgrade with old symlink: link removed, target kept');
+    is($run->(files => sub { symlink($target, $link) or die; $write->($main::P{systemd_helper}, '') }) . (-l $link ? ' link' : ' nolink'),
+        'ok=1 | legacy_done |  | noconf | noblock |  link', 'Debian 12+ with old symlink: left until the next boot or save');
+    {
+        local *main::write_atomic = sub { return 0 };
+        is($run->(change => sub { $_[0]{MAIN}{enabled} = JSON::PP::false }), 'ok=0 |  | write_failed | noconf | block | ',
+            'old block cannot be removed: reported');
+    }
+}
+
+# --- The JSON report is the only output (have_nmap must not print the path) -------------------
+SKIP: {
+    skip 'needs Linux', 1 unless $^O eq 'linux';
+    my $d = tempdir(CLEANUP => 1);
+    open(my $o, '>', "$d/nmap") or die; print $o "#!/bin/sh\n"; close $o; chmod 0755, "$d/nmap";
+    open($o, '>', "$d/cfg.json") or die; print $o JSON::PP->new->encode($cfg); close $o;
+    open($o, '>', "$d/run.pl") or die;
+    print $o "do '$root/sbin/dnsmasq-root' or die; no warnings; *main::read_as_lbuser = \\&main::slurp;\n",
+        "print JSON::PP->new->canonical->encode(main::cmd_apply('$d/cfg.json', 1)), \"\\n\";\n";
+    close $o;
+    my @out = `PATH='$d':"\$PATH" perl '$d/run.pl'`;
+    is(join('', map { /^\{.*\}$/ ? "json\n" : $_ } @out), "json\n", 'DHCP with nmap: stdout is exactly one JSON line');
+}
+
 # --- Helper command line (non-root: refuses) ------------------------------------------
 sub run_helper { my $o = `perl '$root/sbin/dnsmasq-root' @_ 2>&1`; return ($? >> 8, $o); }
 my ($rc) = run_helper();
@@ -363,7 +479,7 @@ unlike($cgi, qr/\$log->LOG(?!START\b|END\b)\w+/, 'cgi: uses LoxBerry logging met
 
 # --- postroot.sh on upgrade: old control server is stopped, dnsmasq is left running -----------
 SKIP: {
-    skip 'needs Linux with bash', 4 unless $^O eq 'linux';
+    skip 'needs Linux with bash', 7 unless $^O eq 'linux';
     my $t = tempdir(CLEANUP => 1);
     mkdir "$t/$_" for qw(bin home pkg pkg/sbin);
     my $stub = sub { open(my $o, '>', "$t/bin/$_[0]") or die; print $o "#!/bin/sh\n$_[1]\n"; close $o; chmod 0755, "$t/bin/$_[0]"; };
@@ -380,6 +496,17 @@ SKIP: {
     like($calls, qr{^pkill -f dnsmasq/bin/server_control\.pl$}m, 'postroot: old control server is stopped');
     like($calls, qr{^helper legacy$}m, 'postroot: only the legacy cleanup of the helper is run');
     unlike($calls, qr{^(?:systemctl|service|apt-get)|helper (?:apply|boot|restart|stop|deactivate)}m, 'postroot: dnsmasq is not restarted or stopped');
+
+    # what the helper reports decides the installation output; only exit code 2 and above aborts
+    for my $case ([ 'not taken over', 1, '"legacy_done"', qr/^<WARNING> .*could not be taken over/m ],
+                  [ 'other file broken', 1, '"settings_installed","legacy_done"', qr/^<OK> DNSmasq settings.*^<WARNING> .*another configuration file/ms ],
+                  [ 'taken over, line rejected', 0, '"settings_installed","lines_rejected"', qr/^<OK> DNSmasq settings.*^<WARNING> Some advanced/ms ]) {
+        my ($label, $exit, $messages, $expect) = @$case;
+        $stub->('install', "for a; do last=\$a; done\ncase \"\$*\" in *\" -d \"*|-d\\ *) mkdir -p \"\$last\";; *) cp '$t/helper' \"\$last\"; chmod 755 \"\$last\";; esac");
+        open($o, '>', "$t/helper") or die; print $o "#!/bin/sh\necho '{\"messages\":[$messages]}'\nexit $exit\n"; close $o;
+        my $out = `PATH='$t/bin':"\$PATH" bash '$t/postroot.sh' x dnsmasq dnsmasq 1 '$t/home' '$t/pkg' 2>&1`;
+        ok($? == 0 && $out =~ $expect, "postroot, $label: installation goes on and says so") or diag($out);
+    }
 }
 
 # --- Templates and language files ------------------------------------------------------------

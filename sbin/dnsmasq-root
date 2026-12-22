@@ -25,12 +25,15 @@
 #   stop     stop dnsmasq without changing configuration
 #   remove   withdraw the configuration and remove the helper's state (uninstall)
 #   legacy   remove the old /etc/init.d/dnsmasq modification of plugin < 2026
+#            (upgrade). Where the service still runs that script (Debian 11), the
+#            saved settings are installed and tested first, without a restart.
 #   foreign  list the files of others in /etc/dnsmasq.d (read only, needs no root:
 #            the web interface calls it directly, so both use the same rule)
 #
 # All commands print one JSON report on stdout:
 #   {"ok":1|0, "errors":[...], "rejected":[...], "messages":[...]}
-# Exit codes: 0 ok, 1 error (old configuration kept/restored), 64 usage, 77 not root.
+# Exit codes: 0 ok, 1 error (old configuration kept/restored), 2 legacy: the old
+# modification could not be removed, 64 usage, 77 not root.
 
 use strict;
 use warnings;
@@ -51,6 +54,8 @@ our %P = (
     initsrv   => "/etc/init.d/dnsmasq",
     maincfg   => "/etc/dnsmasq.conf",
     defaults  => "/etc/default/dnsmasq",
+    # Debian 12+: dnsmasq.service starts through this script, not through initsrv
+    systemd_helper => "/usr/share/dnsmasq/systemd-helper",
 );
 
 # --- Whitelist for the free-text "extra options" ------------------------------
@@ -304,7 +309,7 @@ sub restart_dnsmasq { return 1 if $DRY_SERVICES; return run_cmd('systemctl', 're
 sub stop_dnsmasq    { return 1 if $DRY_SERVICES; return run_cmd('systemctl', 'stop', 'dnsmasq') == 0 || run_cmd('service', 'dnsmasq', 'stop') == 0; }
 sub active_dnsmasq  { return !$DRY_SERVICES && run_cmd('systemctl', 'is-active', '--quiet', 'dnsmasq') == 0; }
 
-sub have_nmap { return run_cmd('which', 'nmap') == 0; }
+sub have_nmap { my ($rc) = capture('which', 'nmap'); return $rc == 0; }  # stdout is the JSON report
 
 sub remove_legacy_link {
     my $path = "$P{confdir}/dnsmasq_plugin.conf";
@@ -340,6 +345,13 @@ sub ensure_conf_dir {
 }
 
 # Plugin versions before 2026 patched /etc/init.d/dnsmasq (--conf-file=<plugin dir>).
+# True if the service really runs with that modification.
+sub legacy_block_in_use {
+    my $s = slurp($P{initsrv});
+    return defined $s && $s =~ /^#### Start LoxBerry-Plugin DNSmasq/m && !-e $P{systemd_helper};
+}
+
+# Returns 1 if changed, 0 if there was nothing to do, undef if writing failed.
 sub legacy_cleanup {
     my $s = slurp($P{initsrv});
     return 0 unless defined $s;
@@ -347,8 +359,7 @@ sub legacy_cleanup {
     $s =~ s/^#### Start LoxBerry-Plugin DNSmasq.*?^#### End LoxBerry-Plugin DNSmasq[^\n]*\n?//msg;
     $s =~ s/--local-service//g;         # keep serving other subnets, as earlier plugin versions did
     return 0 if $s eq $orig;
-    write_atomic($P{initsrv}, $s, 0755);
-    return 1;
+    return write_atomic($P{initsrv}, $s, 0755) ? 1 : undef;
 }
 
 sub plugin_enabled {
@@ -436,59 +447,117 @@ sub other_configs {
 }
 
 # --- Commands -----------------------------------------------------------------------
-sub cmd_apply {
-    my ($cfgfile, $dry) = @_;
+# Loads and validates the settings. Returns (report, build result or undef).
+sub prepare {
+    my ($c, $err) = @_;
     my %r = (ok => 0, errors => [], rejected => [], messages => []);
-    my ($c, $err) = load_config($cfgfile);
     if (!$c) { push @{$r{errors}}, { field => "config", reason => $err }; return \%r; }
     my $b = build($c);
     $r{errors}   = $b->{errors};
     $r{rejected} = $b->{rejected};
     return \%r if @{ $b->{errors} };
     if (!@{ $b->{lines} }) { push @{$r{errors}}, { field => "config", reason => "empty_configuration" }; return \%r; }
+    return (\%r, $b);
+}
+
+# Writes the generated files and tests them; on failure the previous ones are put
+# back. Never touches the service. Returns true if the new files are installed.
+# $keep: keep them if dnsmasq --test fails without them as well (a broken file of
+# someone else, so dnsmasq cannot start either way).
+sub install_config {
+    my ($b, $r, $keep) = @_;
+    umask 022;
+    for my $d ($P{confdir}, $P{hostsdir}, $P{statedir}) {
+        mkdir_root($d) or do { push @{$r->{errors}}, { field => "system", reason => "mkdir_failed", value => $d }; return 0; };
+    }
+    ensure_conf_dir();
+
+    my $oldconf  = slurp($P{conffile});
+    my $oldhosts = slurp($P{hostsfile});
+    my $hostscontent = join("\n", @{ $b->{hosts} }) . (@{ $b->{hosts} } ? "\n" : "");
+    my $write = sub { write_atomic($P{hostsfile}, $hostscontent, 0644) && write_atomic($P{conffile}, render_conf($b), 0644) };
+    my $restore = sub {
+        if (defined $oldconf) { write_atomic($P{conffile}, $oldconf, 0644); } else { unlink $P{conffile}; }
+        if (defined $oldhosts) { write_atomic($P{hostsfile}, $oldhosts, 0644); } else { unlink $P{hostsfile}; }
+    };
+    if (!remove_legacy_link() || !$write->()) {
+        push @{$r->{errors}}, { field => "system", reason => "write_failed" };
+        return 0;
+    }
+    my ($rc, $out, $own_ok) = test_dnsmasq();
+    return 1 if $rc == 0;
+    $out =~ s/\s+$//;
+    push @{$r->{errors}}, { field => "dnsmasq", reason => ($own_ok ? "dnsmasq_test_failed_other" : "dnsmasq_test_failed"), value => $out };
+    $restore->();
+    if ($keep && $own_ok) {
+        my ($without) = capture(test_args_full());
+        if ($without != 0) {
+            return 1 if $write->();
+            $restore->();
+        }
+    }
+    push @{$r->{messages}}, "previous_restored";
+    return 0;
+}
+
+sub cmd_apply {
+    my ($cfgfile, $dry) = @_;
+    my ($r, $b) = prepare(load_config($cfgfile));
+    return $r unless $b;
     # nmap is not installed by the plugin. Without it we cannot look for a second
     # DHCP server: tell the user, but apply the configuration anyway.
     my $dhcp_on = grep { /^dhcp-range=/ } @{ $b->{lines} };
     my $probe = $dhcp_on && have_nmap();
-    push @{$r{messages}}, "dhcp_probe_unavailable" if $dhcp_on && !$probe;
-    if ($dry) { $r{ok} = 1; push @{$r{messages}}, "check_ok"; return \%r; }
+    push @{$r->{messages}}, "dhcp_probe_unavailable" if $dhcp_on && !$probe;
+    if ($dry) { $r->{ok} = 1; push @{$r->{messages}}, "check_ok"; return $r; }
 
-    umask 022;
     legacy_cleanup();
-    for my $d ($P{confdir}, $P{hostsdir}, $P{statedir}) {
-        mkdir_root($d) or do { push @{$r{errors}}, { field => "system", reason => "mkdir_failed", value => $d }; return \%r; };
-    }
-    ensure_conf_dir();
-
     # Our own running DHCP server must not answer the probe for other DHCP servers.
     my $stopped = 0;
     if ($probe) {
         $stopped = stop_dnsmasq() if active_dnsmasq();
         my ($rc, $out) = capture('timeout', '30', 'nmap', '--script', 'broadcast-dhcp-discover');
-        push @{$r{messages}}, "other_dhcp_server" if $out =~ /Server Identifier/;
+        push @{$r->{messages}}, "other_dhcp_server" if $out =~ /Server Identifier/;
     }
 
-    my $oldconf  = slurp($P{conffile});
-    my $oldhosts = slurp($P{hostsfile});
-    my $hostscontent = join("\n", @{ $b->{hosts} }) . (@{ $b->{hosts} } ? "\n" : "");
-    if (!remove_legacy_link() || !write_atomic($P{hostsfile}, $hostscontent, 0644) || !write_atomic($P{conffile}, render_conf($b), 0644)) {
-        push @{$r{errors}}, { field => "system", reason => "write_failed" };
+    if (!install_config($b, $r)) {
         restart_dnsmasq() if $stopped;
-        return \%r;
+        return $r;
     }
-    my ($rc, $out, $own_ok) = test_dnsmasq();
-    if ($rc != 0) {
-        $out =~ s/\s+$//;
-        push @{$r{errors}}, { field => "dnsmasq", reason => ($own_ok ? "dnsmasq_test_failed_other" : "dnsmasq_test_failed"), value => $out };
-        if (defined $oldconf) { write_atomic($P{conffile}, $oldconf, 0644); } else { unlink $P{conffile}; }
-        if (defined $oldhosts) { write_atomic($P{hostsfile}, $oldhosts, 0644); } else { unlink $P{hostsfile}; }
-        push @{$r{messages}}, "previous_restored";
-        restart_dnsmasq() if $stopped;
-        return \%r;
+    if (restart_dnsmasq()) { $r->{ok} = 1; push @{$r->{messages}}, "restarted"; }
+    else { push @{$r->{errors}}, { field => "dnsmasq", reason => "start_failed" }; }
+    return $r;
+}
+
+# Upgrade from a plugin version before 2026. Never stops or restarts dnsmasq and
+# does not search for other DHCP servers.
+# Debian 11 runs the modified init script, so the old settings are in effect: they
+# are installed and tested first, so a later restart of dnsmasq does not lose them.
+# On Debian 12+ they were not in effect and nothing is installed: a restart must
+# not switch on DNS or DHCP settings that the user has not saved or booted with.
+# The old modification is removed in every case: with it, dnsmasq (root) reads a
+# file that "loxberry" can write (dhcp-script= there would run as root).
+sub cmd_legacy {
+    my ($cfgfile) = @_;
+    my $r = { ok => 0, errors => [], rejected => [], messages => [] };
+    if (legacy_block_in_use()) {
+        eval {
+            my ($c, $err) = load_config($cfgfile);
+            my $on = $c && ref $c->{MAIN} eq 'HASH' && $c->{MAIN}{enabled} && $c->{MAIN}{enabled} ne 'false';
+            if (!$c || $on) {                                   # disabled: nothing to install
+                ($r, my $b) = prepare($c, $err);
+                if ($b) {
+                    push @{$r->{messages}}, "settings_installed" if install_config($b, $r, 1);
+                    push @{$r->{messages}}, "lines_rejected" if @{ $r->{rejected} };
+                }
+            }
+            1;
+        } or push @{$r->{errors}}, { field => "system", reason => "internal_error", value => "$@" };
     }
-    if (restart_dnsmasq()) { $r{ok} = 1; push @{$r{messages}}, "restarted"; }
-    else { push @{$r{errors}}, { field => "dnsmasq", reason => "start_failed" }; }
-    return \%r;
+    if (defined legacy_cleanup()) { push @{$r->{messages}}, "legacy_done"; }
+    else { push @{$r->{errors}}, { field => "system", reason => "write_failed", value => $P{initsrv} }; }
+    $r->{ok} = @{ $r->{errors} } ? 0 : 1;
+    return $r;
 }
 
 sub service_report {
@@ -559,13 +628,15 @@ sub main {
     elsif ($cmd eq 'restart') { $r = cmd_restart(); }
     elsif ($cmd eq 'stop')   { $r = cmd_stop(); }
     elsif ($cmd eq 'remove') { $r = cmd_remove(); }
-    else                     { legacy_cleanup(); $r = { ok => 1, errors => [], rejected => [], messages => ["legacy_done"] }; }
+    else                     { $r = cmd_legacy($cfgfile); }
 
     $r->{time} = time();
     $r->{command} = $cmd;
     my $json = JSON::PP->new->canonical->encode($r);
     if ($cmd =~ /\A(?:apply|deactivate|boot)\z/ && -d $P{statedir}) { write_atomic($P{status}, "$json\n", 0644); }
     print "$json\n";
+    # postroot.sh must tell "settings not installed" from "old modification still there"
+    exit 2 if $cmd eq 'legacy' && !grep { $_ eq 'legacy_done' } @{ $r->{messages} };
     exit($r->{ok} ? 0 : 1);
 }
 

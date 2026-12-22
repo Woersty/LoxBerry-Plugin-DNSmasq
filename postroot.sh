@@ -38,9 +38,33 @@ for d in "$LBHOME/config/plugins/dnsmasq" "$LBHOME/log/plugins/dnsmasq"; do
 	fi
 done
 
-# Do not restart an existing DNS service during installation. Apply the saved
-# settings on the next boot or when the user explicitly saves them.
-"$HELPER_DIR/dnsmasq-root" legacy || exit 2
+# Do not restart an existing DNS service during installation. "legacy" removes the
+# init script modification of older plugin versions; where the service still used
+# it (Debian 11) it installs the saved settings first. Elsewhere they are applied
+# on the next boot or when the user saves them.
+REPORT=$("$HELPER_DIR/dnsmasq-root" legacy)
+RC=$?
+echo "$REPORT"
+# 1: settings not (fully) taken over, the installation goes on
+[ $RC -le 1 ] || exit 2
+case "$REPORT" in
+	*'"settings_installed"'*)
+		echo "<OK> DNSmasq settings taken over, they are used from the next start of dnsmasq"
+		if [ $RC -ne 0 ]; then
+			echo "<WARNING> dnsmasq --test reports an error in another configuration file (e.g. in /etc/dnsmasq.d). Correct it before dnsmasq is restarted."
+		fi
+		;;
+	*)
+		if [ $RC -ne 0 ]; then
+			echo "<WARNING> The DNSmasq settings could not be taken over (details in the line above). The running dnsmasq was not changed."
+			echo "<WARNING> Open the DNSmasq plugin page, check the settings and use 'Save and apply' before dnsmasq is restarted."
+		fi
+		;;
+esac
+case "$REPORT" in
+	*'"lines_rejected"'*)
+		echo "<WARNING> Some advanced options are not allowed and were left out, see the line above." ;;
+esac
 
 # The control server of plugin versions before 2026.12.20 ran as root and is not
 # used anymore. Stop only that process; dnsmasq itself keeps running.
