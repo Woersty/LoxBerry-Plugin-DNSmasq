@@ -43,13 +43,15 @@
   }
 
   /* ---- Report (errors, rejected lines, messages) ---- */
+  var NOTICES = ["other_dhcp_server", "dhcp_probe_unavailable"];
+  function hasNotice(r) { return (r.messages || []).some(function (m) { return NOTICES.indexOf(m) >= 0; }); }
   function showReport(r, okText, errorText) {
     var box = $("dm_report");
     if (!box) { return; }
     box.innerHTML = "";
     if (!r) { box.className = "dm-report"; return; }
     var errors = r.errors || [], rejected = r.rejected || [], msgs = r.messages || [];
-    var cls = errors.length ? "err" : (rejected.length || msgs.indexOf("other_dhcp_server") >= 0 ? "warn" : "ok");
+    var cls = errors.length ? "err" : (rejected.length || hasNotice(r) ? "warn" : "ok");
     box.className = "dm-report " + cls;
     box.appendChild(el("strong", {}, errors.length ? (errorText || tr("REPORT_FAILED")) : (okText || tr("REPORT_OK"))));
     var ul = el("ul");
@@ -62,7 +64,7 @@
       ul.appendChild(el("li", {}, t));
     });
     msgs.forEach(function (m) {
-      if (m === "other_dhcp_server") { ul.appendChild(el("li", {}, tr("MSG_" + m))); }
+      if (NOTICES.indexOf(m) >= 0) { ul.appendChild(el("li", {}, tr("MSG_" + m))); }
     });
     if (ul.childNodes.length) { box.appendChild(ul); }
     box.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -238,7 +240,7 @@
     call("load").then(function (d) {
       cfg = d.config;
       toForm(cfg);
-      if (d.report && ((d.report.rejected || []).length || (d.report.errors || []).length)) { showReport(d.report, tr("REPORT_LAST")); }
+      if (d.report && ((d.report.rejected || []).length || (d.report.errors || []).length || hasNotice(d.report))) { showReport(d.report, tr("REPORT_LAST")); }
       else if (d.migrated) { showReport({ messages: [] }, tr("MSG_MIGRATED")); }
     }).catch(function (e) {
       var box = $("dm_report");

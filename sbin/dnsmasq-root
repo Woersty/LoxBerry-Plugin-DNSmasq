@@ -292,6 +292,8 @@ sub restart_dnsmasq { return 1 if $DRY_SERVICES; return run_cmd('systemctl', 're
 sub stop_dnsmasq    { return 1 if $DRY_SERVICES; return run_cmd('systemctl', 'stop', 'dnsmasq') == 0 || run_cmd('service', 'dnsmasq', 'stop') == 0; }
 sub active_dnsmasq  { return !$DRY_SERVICES && run_cmd('systemctl', 'is-active', '--quiet', 'dnsmasq') == 0; }
 
+sub have_nmap { return run_cmd('which', 'nmap') == 0; }
+
 sub remove_legacy_link {
     my $path = "$P{confdir}/dnsmasq_plugin.conf";
     return !-l $path || unlink($path);
@@ -364,6 +366,11 @@ sub cmd_apply {
     $r{rejected} = $b->{rejected};
     return \%r if @{ $b->{errors} };
     if (!@{ $b->{lines} }) { push @{$r{errors}}, { field => "config", reason => "empty_configuration" }; return \%r; }
+    # nmap is not installed by the plugin. Without it we cannot look for a second
+    # DHCP server: tell the user, but apply the configuration anyway.
+    my $dhcp_on = grep { /^dhcp-range=/ } @{ $b->{lines} };
+    my $probe = $dhcp_on && have_nmap();
+    push @{$r{messages}}, "dhcp_probe_unavailable" if $dhcp_on && !$probe;
     if ($dry) { $r{ok} = 1; push @{$r{messages}}, "check_ok"; return \%r; }
 
     umask 022;
@@ -375,7 +382,7 @@ sub cmd_apply {
 
     # Our own running DHCP server must not answer the probe for other DHCP servers.
     my $stopped = 0;
-    if (@{ $b->{lines} } && grep { /^dhcp-range=/ } @{ $b->{lines} } and run_cmd('which', 'nmap') == 0) {
+    if ($probe) {
         $stopped = stop_dnsmasq() if active_dnsmasq();
         my ($rc, $out) = capture('timeout', '30', 'nmap', '--script', 'broadcast-dhcp-discover');
         push @{$r{messages}}, "other_dhcp_server" if $out =~ /Server Identifier/;

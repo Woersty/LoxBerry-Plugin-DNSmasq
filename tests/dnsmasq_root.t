@@ -93,6 +93,26 @@ for my $case (
 # no injected line in any generated output
 for my $line (@{ $b->{lines} }) { unlike($line, qr/script|conf-file|conf-dir/, "no dangerous line: $line"); }
 
+# --- Missing nmap: notice only, no error ------------------------------------------------
+{
+    no warnings qw(redefine once);
+    my $json = JSON::PP->new->canonical->encode($cfg);
+    local *main::read_as_lbuser = sub { return $json };
+    local *main::have_nmap = sub { return 0 };
+    my $r = main::cmd_apply('unused', 1);
+    ok($r->{ok}, 'nmap missing: not an error');
+    ok((grep { $_ eq 'dhcp_probe_unavailable' } @{ $r->{messages} }), 'nmap missing with DHCP: reported');
+    local *main::have_nmap = sub { return 1 };
+    $r = main::cmd_apply('unused', 1);
+    ok(!(grep { $_ eq 'dhcp_probe_unavailable' } @{ $r->{messages} }), 'nmap present: no notice');
+    local *main::have_nmap = sub { return 0 };
+    my $off = JSON::PP->new->decode($json);
+    $off->{DHCP}{enabled} = JSON::PP::false;
+    $json = JSON::PP->new->encode($off);
+    $r = main::cmd_apply('unused', 1);
+    ok(!(grep { $_ eq 'dhcp_probe_unavailable' } @{ $r->{messages} }), 'nmap missing without DHCP: no notice');
+}
+
 # --- Helper command line (non-root: refuses) ------------------------------------------
 sub run_helper { my $o = `perl '$root/sbin/dnsmasq-root' @_ 2>&1`; return ($? >> 8, $o); }
 my ($rc) = run_helper();
@@ -288,6 +308,7 @@ for my $r (qw(invalid_hostname invalid_ip invalid_time invalid_mac invalid_inter
               stop_failed weather4lox_stop_blocked legacy_config_present restart_config_invalid)) {
     ok(exists $en->{"JS.ERR_$r"}, "language: text for reason $r");
 }
+ok(exists $en->{"JS.MSG_$_"}, "language: text for message $_") for qw(other_dhcp_server dhcp_probe_unavailable);
 ok(-e "$root/webfrontend/html/dnsmasq.css", 'css exists');
 my %ids = map { $_ => 1 } $tpl =~ /\bid="([A-Za-z0-9_]+)"/g;
 my %jsids = map { $_ => 1 } $js =~ /\$\("([A-Za-z0-9_]+)"\)/g;
