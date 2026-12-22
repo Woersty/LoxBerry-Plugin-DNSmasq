@@ -191,9 +191,10 @@ ok(DNSmasqPlugin::defaults()->{DNS}, 'load: defaults on a fresh install');
     my $d = tempdir(CLEANUP => 1);
     local %main::P = (%main::P, confdir => "$d/dnsmasq.d", conffile => "$d/dnsmasq.d/loxberry-dnsmasq.conf",
         hostsdir => "$d/h", hostsfile => "$d/h/hosts", statedir => "$d/s", leasefile => "$d/s/l", status => "$d/s/st",
-        w4lconf => "$d/dnsmasq.d/weather4lox.conf");
+        maincfg => "$d/dnsmasq.conf", defaults => "$d/default");
     mkdir "$d/dnsmasq.d"; mkdir "$d/h";
-    for my $f ($main::P{conffile}, $main::P{hostsfile}, $main::P{w4lconf}) { open(my $o, '>', $f) or die; print $o "x\n"; close $o; }
+    my $w4lconf = "$d/dnsmasq.d/weather4lox.conf";
+    for my $f ($main::P{conffile}, $main::P{hostsfile}, $w4lconf) { open(my $o, '>', $f) or die; print $o "x\n"; close $o; }
     my $target = "$d/legacy.cfg";
     open(my $legacy, '>', $target) or die;
     print $legacy "local=/home.test/\n";
@@ -203,21 +204,22 @@ ok(DNSmasqPlugin::defaults()->{DNS}, 'load: defaults on a fresh install');
     no warnings "once";
     local $main::DRY_SERVICES = 1;
     my $r = main::cmd_stop();
-    is($r->{errors}[0]{reason}, 'weather4lox_stop_blocked', 'stop: rejected while Weather4Lox needs it');
+    is($r->{errors}[0]{reason}, 'foreign_stop_blocked', 'stop: rejected while Weather4Lox needs it');
     ok(-f $main::P{conffile} && -f $main::P{hostsfile} && -l $link, 'blocked stop leaves configuration intact');
-    unlink $main::P{w4lconf};
+    unlink $w4lconf;
     $r = main::cmd_stop();
     is_deeply($r->{messages}, ['stopped'], 'stop: dnsmasq is stopped if Weather4Lox is not there');
     ok(-f $main::P{conffile} && -f $main::P{hostsfile} && -l $link, 'successful stop leaves configuration intact');
     is(main::cmd_restart()->{errors}[0]{reason}, 'legacy_config_present', 'restart does not load the old symlink');
-    open(my $w4l, '>', $main::P{w4lconf}) or die;
+    open(my $w4l, '>', $w4lconf) or die;
+    print $w4l "address=/x/192.0.2.9\n";
     close $w4l;
     $r = main::cmd_deactivate();
     is_deeply($r->{messages}, ['deactivated'], 'deactivation is distinct from stopping');
     ok(!-e $main::P{conffile} && !-e $main::P{hostsfile}, 'deactivate withdraws only generated files');
     ok(!-l $link && -f $target, 'deactivate removes the old link and keeps its target');
     $r = main::cmd_remove();
-    ok(-f $main::P{w4lconf}, 'remove (uninstall): weather4lox.conf is not removed');
+    ok(-f $w4lconf, 'remove (uninstall): weather4lox.conf is not removed');
 
     is_deeply([main::test_args_full()], ['dnsmasq', '--test', "--conf-dir=$d/dnsmasq.d,*.conf"],
         'dnsmasq --test reads the conf directory explicitly (Debian passes it only via /etc/default/dnsmasq)');
@@ -244,6 +246,105 @@ ok(DNSmasqPlugin::defaults()->{DNS}, 'load: defaults on a fresh install');
         isnt($rc, 0, 'test_dnsmasq: fails with own bad file');
         is($own, 0, 'test_dnsmasq: own file is reported as bad');
     }
+}
+
+# --- Files of others: what blocks stopping, what is shown --------------------------------
+{
+    my $d = tempdir(CLEANUP => 1);
+    my $c = "$d/dnsmasq.d";
+    mkdir $c or die;
+    local %main::P = (%main::P, confdir => $c, conffile => "$c/loxberry-dnsmasq.conf",
+        maincfg => "$d/dnsmasq.conf", defaults => "$d/default");
+    no warnings 'once';
+    local $main::DRY_SERVICES = 1;
+    my $write = sub { my ($p, $t) = @_; open(my $o, '>', $p) or die "$p: $!"; print $o $t; close $o; chmod 0644, $p; };
+    my $listed = sub { join ' ', map { $_->{name} . ($_->{active} ? '' : '(off)') } @{ main::other_configs() } };
+    my $stop = sub { my $r = main::cmd_stop(); $r->{ok} ? 'stopped' : "$r->{errors}[0]{reason}: $r->{errors}[0]{value}" };
+    my $readme = "# All files in this directory will be read by dnsmasq as \n# configuration files\n#\n\n";
+    my $debian = "#CONFIG_DIR=/nowhere\nCONFIG_DIR=/etc/x\nCONFIG_DIR=$c,.dpkg-dist,.dpkg-old,.dpkg-new\n";
+
+    for my $case ([ 'plugin conf-dir', '', "conf-dir=$c/,*.conf\n" ], [ 'Debian CONFIG_DIR', $debian, "#conf-dir=$c\n" ], [ 'no setting', '', '' ]) {
+        my ($label, $def, $main) = @$case;
+        unlink glob("$c/*");
+        $write->("$d/default", $def);
+        $write->("$d/dnsmasq.conf", $main);
+        is($listed->(), '', "$label: no foreign file");
+        is($stop->(), 'stopped', "$label: stop allowed without foreign file");
+        $write->("$c/README", $readme);
+        $write->("$c/loxberry-dnsmasq.conf", "no-hosts\n");
+        $write->("$c/empty.conf", "\n   # only a comment\n");
+        $write->("$c/.hidden.conf", "no-hosts\n");
+        $write->("$c/backup.conf~", "no-hosts\n");
+        $write->("$c/#edit.conf#", "no-hosts\n");
+        is($listed->(), '', "$label: README, comments, own, hidden and backup files do not count");
+        is($stop->(), 'stopped', "$label: stop allowed with README only");
+        $write->("$c/weather4lox.conf", "address=/x/192.0.2.9\n");
+        is($listed->(), 'weather4lox.conf', "$label: weather4lox.conf");
+        is($stop->(), 'foreign_stop_blocked: weather4lox.conf', "$label: stop blocked by weather4lox.conf");
+        unlink "$c/weather4lox.conf";
+        $write->("$c/other.conf", "# c\n  no-hosts\n");
+        is($stop->(), 'foreign_stop_blocked: other.conf', "$label: stop blocked by any other .conf");
+    }
+
+    # a name without .conf: read by Debian's default, not with a *.conf filter
+    unlink glob("$c/*");
+    $write->("$c/extra", "no-hosts\n");
+    $write->("$c/old.dpkg-old", "no-hosts\n");
+    $write->("$d/default", '');
+    $write->("$d/dnsmasq.conf", "conf-dir=$c,*.conf\n");
+    is($listed->(), 'extra(off) old.dpkg-old(off)', '*.conf only: other names are listed as not read');
+    is($stop->(), 'stopped', '*.conf only: they do not block');
+    $write->("$d/default", "CONFIG_DIR=\"$c,.dpkg-dist,.dpkg-old,.dpkg-new\"\n");
+    is($listed->(), 'extra old.dpkg-old(off)', 'Debian default plus *.conf line: union of both');
+    is($stop->(), 'foreign_stop_blocked: extra', 'Debian default: a file without .conf blocks');
+
+    SKIP: {
+        skip 'needs Linux', 12 unless $^O eq 'linux';
+        unlink glob("$c/*");
+        $write->("$d/default", '');
+        $write->("$c/secret.conf", "# comment\n");
+        chmod 0600, "$c/secret.conf";
+        is($listed->(), 'secret.conf', 'not world-readable: counts, whoever asks');
+        is($stop->(), 'foreign_stop_blocked: secret.conf', 'not world-readable: blocks');
+        my $f = DNSmasqPlugin::foreign_files($c, main::other_configs());
+        SKIP: {
+            skip 'this user can read it', 1 if -r "$c/secret.conf";
+            ok(!$f->[0]{readable} && $f->[0]{text} eq '', 'unreadable: no content');
+        }
+        unlink "$c/secret.conf";
+        $write->("$d/target", "no-hosts\nSECRET\n");
+        symlink("$d/target", "$c/link.conf") or die;
+        symlink("$d/target", "$c/dnsmasq_plugin.conf") or die;
+        is($listed->(), 'link.conf', 'link counts, the old plugin link does not');
+        $f = DNSmasqPlugin::foreign_files($c, main::other_configs());
+        ok(!$f->[0]{readable} && $f->[0]{text} eq '', 'link: content is not shown');
+        unlink "$c/link.conf", "$c/dnsmasq_plugin.conf";
+        $write->("$c/dnsmasq_plugin.conf", "no-hosts\n");
+        is($listed->(), 'dnsmasq_plugin.conf', 'a real file with the old link name is foreign');
+        unlink "$c/dnsmasq_plugin.conf";
+        mkdir "$c/sub.conf" or die;
+        system('mkfifo', "$c/pipe.conf") == 0 or die;
+        is($listed->(), '', 'directories and pipes are skipped');
+        rmdir "$c/sub.conf"; unlink "$c/pipe.conf";
+
+        # the web interface runs the helper itself, without root
+        my $json = `perl '$root/sbin/dnsmasq-root' foreign 2>&1`;
+        is($? >> 8, 0, 'foreign: no root needed');
+        is(ref eval { JSON::PP->new->decode($json)->{files} }, 'ARRAY', 'foreign: JSON list');
+
+        # HTML stays data, the content and number of files are limited
+        my $evil = "<img src=x onerror=alert(1)>.conf";
+        $write->("$c/$evil", "address=/x/1.2.3.4 <script>\n");
+        $f = DNSmasqPlugin::foreign_files($c, main::other_configs());
+        is_deeply([ $f->[0]{name}, $f->[0]{text} ], [ $evil, "address=/x/1.2.3.4 <script>\n" ], 'HTML in name and content: passed as data');
+        $write->("$c/big.conf", "no-hosts\n" x 5000);
+        $write->("$c/f$_.conf", "no-hosts\n") for 10 .. 40;
+        $f = DNSmasqPlugin::foreign_files($c, main::other_configs());
+        is(scalar @$f, 20, 'at most 20 files are shown');
+        my ($big) = grep { $_->{name} eq 'big.conf' } @$f;
+        ok($big->{truncated} && length($big->{text}) == 16384, 'long content is cut');
+    }
+    like(read_file("$root/webfrontend/html/dnsmasq.js"), qr/el\("pre", \{\}, f\.readable/, 'others: written as text, not as HTML');
 }
 
 # --- sudoers: exactly one rule, only the helper -----------------------------------------
@@ -314,7 +415,7 @@ for my $r (qw(invalid_hostname invalid_ip invalid_time invalid_mac invalid_inter
               config_invalid_json empty_configuration mkdir_failed write_failed dnsmasq_test_failed dnsmasq_test_failed_other start_failed
               helper_failed forbidden_characters option_not_allowed forbidden invalid_json save_failed internal_error request_failed
               http_error unexpected_response server_unreachable
-              stop_failed weather4lox_stop_blocked legacy_config_present restart_config_invalid)) {
+              stop_failed foreign_stop_blocked legacy_config_present restart_config_invalid)) {
     ok(exists $en->{"JS.ERR_$r"}, "language: text for reason $r");
 }
 ok(exists $en->{"JS.MSG_$_"}, "language: text for message $_") for qw(other_dhcp_server dhcp_probe_unavailable);

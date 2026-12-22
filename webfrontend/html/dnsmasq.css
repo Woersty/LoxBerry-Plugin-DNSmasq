@@ -38,6 +38,9 @@
 .dm-report.warn { display: block; border-color: #ef6c00; }
 .dm-report.err { display: block; border-color: #c62828; }
 .dm-report ul { margin: .25rem 0 0 1.2rem; padding: 0; }
+.dm details { margin-top: .5rem; }
+.dm summary { cursor: pointer; overflow-wrap: anywhere; }
+.dm pre { max-height: 20rem; overflow: auto; margin: .25rem 0; padding: .5rem; border: 1px solid var(--lb-card-border, #ddd); border-radius: 6px; font-size: .85em; white-space: pre-wrap; overflow-wrap: anywhere; }
 .dm-field-error { outline: 2px solid #c62828; }
 @media (max-width: 600px) {
   .dm .lb-card { padding: .75rem; }

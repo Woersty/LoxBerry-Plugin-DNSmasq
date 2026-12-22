@@ -1,4 +1,4 @@
-<link rel="stylesheet" href="/plugins/<TMPL_VAR PLUGINDIR>/dnsmasq.css?v=3">
+<link rel="stylesheet" href="/plugins/<TMPL_VAR PLUGINDIR>/dnsmasq.css?v=4">
 <div class="dm" id="dm">
 
 <div id="dm_report" class="dm-report" role="status"></div>
@@ -15,7 +15,7 @@
     <span id="dm_plugin_config">...</span>
     <span class="dm-status-label"><TMPL_VAR UI.LABEL_LAST_APPLY></span>
     <span id="dm_last_apply">...</span>
-    <div id="dm_weather4lox" class="lb-form-help hint" hidden></div>
+    <div id="dm_foreign" class="lb-form-help hint" hidden></div>
     <div id="dm_legacy" class="lb-form-help hint" hidden></div>
   </div>
   <div class="lb-actions">
@@ -136,6 +136,12 @@
   <textarea class="lb-textarea" id="f_extra" rows="6" style="width:100%"></textarea>
 </div>
 
+<div class="lb-card" id="dm_others" hidden>
+  <h3><TMPL_VAR UI.TITLE_OTHERS></h3>
+  <div class="lb-form-help hint"><TMPL_VAR UI.HELP_OTHERS></div>
+  <div id="dm_others_list"></div>
+</div>
+
 <div class="lb-actions dm-main-actions">
   <button type="button" class="lb-btn lb-btn-primary" id="dm_save" disabled><TMPL_VAR UI.BTN_SAVE></button>
   <button type="button" class="lb-btn lb-btn-danger" id="dm_reset" disabled><TMPL_VAR UI.BTN_RESET></button>
@@ -170,4 +176,4 @@ var DM_I18N = <TMPL_VAR I18N_JSON>;
 var DM_FORM = "<TMPL_VAR FORM_NAME>";
 var DM_URL = "index.cgi";
 </script>
-<script src="/plugins/<TMPL_VAR PLUGINDIR>/dnsmasq.js?v=5"></script>
+<script src="/plugins/<TMPL_VAR PLUGINDIR>/dnsmasq.js?v=6"></script>

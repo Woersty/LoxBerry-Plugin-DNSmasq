@@ -155,6 +155,19 @@
   }
   function toggleDhcp() { $("dm_dhcp_fields").hidden = !$("f_dhcp_enabled").checked; }
 
+  /* ---- Files of others in /etc/dnsmasq.d (read only) ---- */
+  function showOthers(files) {
+    var box = $("dm_others_list");
+    box.innerHTML = "";
+    $("dm_others").hidden = !(files && files.length);
+    (files || []).forEach(function (f) {
+      var d = el("details");
+      d.appendChild(el("summary", {}, f.name + (f.active ? "" : " (" + tr("OTHER_NOT_READ") + ")")));
+      d.appendChild(el("pre", {}, f.readable ? f.text + (f.truncated ? "\n..." : "") : tr("OTHER_UNREADABLE")));
+      box.appendChild(d);
+    });
+  }
+
   /* ---- Status ---- */
   var statusRequest = 0;
   function refreshStatus() {
@@ -169,8 +182,9 @@
       $("dm_plugin_config").textContent = tr(s.legacy_config ? "CONFIG_LEGACY" : s.plugin_config ? "CONFIG_INSTALLED" : "CONFIG_ABSENT");
       $("dm_last_apply").textContent = s.last_apply ?
         tr(s.last_apply.ok ? "REPORT_OK" : "LAST_APPLY_FAILED") + " · " + new Date(s.last_apply.time * 1000).toLocaleString() : "—";
-      $("dm_weather4lox").textContent = tr("ERR_weather4lox_stop_blocked");
-      $("dm_weather4lox").hidden = !s.weather4lox;
+      var others = s.foreign_active || [];
+      $("dm_foreign").textContent = tr("ERR_foreign_stop_blocked") + " (" + others.join(", ") + ")";
+      $("dm_foreign").hidden = !others.length;
       $("dm_legacy").textContent = tr("ERR_legacy_config_present");
       $("dm_legacy").hidden = !s.legacy_config;
       updateButtons();
@@ -181,14 +195,14 @@
       b.className = "dm-badge";
       b.textContent = requestError(e);
       ["dm_autostart", "dm_plugin_config", "dm_last_apply"].forEach(function (id) { $(id).textContent = "—"; });
-      $("dm_weather4lox").hidden = $("dm_legacy").hidden = true;
+      $("dm_foreign").hidden = $("dm_legacy").hidden = true;
       updateButtons();
     });
   }
 
   function updateButtons() {
     $("dm_save").disabled = $("dm_reset").disabled = busy || !cfg;
-    $("dm_stop").disabled = busy || !status || !status.active || status.weather4lox;
+    $("dm_stop").disabled = busy || !status || !status.active || (status.foreign_active || []).length > 0;
     $("dm_restart").disabled = busy || !status || status.legacy_config;
     if (status) { $("dm_restart").textContent = tr(status.active ? "BTN_RESTART" : "BTN_START"); }
   }
@@ -240,6 +254,7 @@
     call("load").then(function (d) {
       cfg = d.config;
       toForm(cfg);
+      showOthers(d.others);
       if (d.report && ((d.report.rejected || []).length || (d.report.errors || []).length || hasNotice(d.report))) { showReport(d.report, tr("REPORT_LAST")); }
       else if (d.migrated) { showReport({ messages: [] }, tr("MSG_MIGRATED")); }
     }).catch(function (e) {

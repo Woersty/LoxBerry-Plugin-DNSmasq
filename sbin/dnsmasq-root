@@ -22,9 +22,11 @@
 #   boot     like apply if the plugin is enabled, else like deactivate
 #   deactivate  withdraw the generated configuration, keeping the settings
 #   restart  restart dnsmasq with the installed configuration
-#   stop     stop dnsmasq without changing configuration (unless Weather4Lox uses it)
+#   stop     stop dnsmasq without changing configuration (unless other configs need it)
 #   remove   withdraw the configuration and remove the helper's state (uninstall)
 #   legacy   remove the old /etc/init.d/dnsmasq modification of plugin < 2026
+#   foreign  list the files of others in /etc/dnsmasq.d (read only, needs no root:
+#            the web interface calls it directly, so both use the same rule)
 #
 # All commands print one JSON report on stdout:
 #   {"ok":1|0, "errors":[...], "rejected":[...], "messages":[...]}
@@ -46,7 +48,6 @@ our %P = (
     statedir  => "/var/lib/dnsmasq-loxberry",
     leasefile => "/var/lib/dnsmasq-loxberry/dnsmasq.leases",
     status    => "/var/lib/dnsmasq-loxberry/status.json",
-    w4lconf   => "/etc/dnsmasq.d/weather4lox.conf",        # Weather4Lox cloud emulator shares dnsmasq
     initsrv   => "/etc/init.d/dnsmasq",
     maincfg   => "/etc/dnsmasq.conf",
     defaults  => "/etc/default/dnsmasq",
@@ -366,6 +367,74 @@ sub load_config {
     return ($c, undef);
 }
 
+# --- Files of others in /etc/dnsmasq.d ---------------------------------------------
+# Other plugins (e.g. Weather4Lox) share dnsmasq through their own files. Which
+# names dnsmasq reads there depends on the system: Debian passes CONFIG_DIR from
+# /etc/default/dnsmasq (by default everything except *.dpkg-*), the main config
+# may have conf-dir lines. Returns one list of extension filters per setting.
+sub conf_dir_filters {
+    my @specs;
+    my $d = slurp($P{defaults}); $d = '' unless defined $d;
+    my @env = $d =~ /^[ \t]*CONFIG_DIR=["']?([^"'\s#]*)/mg;
+    push @specs, $env[-1] if @env;
+    my $m = slurp($P{maincfg}); $m = '' unless defined $m;
+    push @specs, $m =~ /^[ \t]*conf-dir[ \t]*=[ \t]*(\S+)/mg;
+    my @filters;
+    for my $spec (@specs) {
+        my ($dir, @ext) = split /,/, $spec;
+        next unless defined $dir;
+        $dir =~ s{/+\z}{};
+        push @filters, \@ext if $dir eq $P{confdir};
+    }
+    return @filters ? @filters : (['*.conf']);        # what ensure_conf_dir() adds
+}
+
+# Extensions work like in dnsmasq: "*.x" reads only those, ".x" skips those.
+sub dnsmasq_reads {
+    my ($name, @filters) = @_;
+    for my $ext (@filters) {
+        my @only = map { /\A\*(.*)\z/s ? $1 : () } @$ext;
+        my @skip = grep { $_ ne '' && !/\A\*/ } @$ext;
+        next if grep { $name =~ /\Q$_\E\z/ } @skip;
+        return 1 if !@only || grep { $name =~ /\Q$_\E\z/ } @only;
+    }
+    return 0;
+}
+
+# True if the file has anything but comments (Debian's README has not). Links and
+# files that not everybody may read count as such without being read: the answer
+# must be the same for root and for the web interface.
+sub has_options {
+    my ($path) = @_;
+    return 1 if -l $path;
+    my @st = stat($path);
+    return 1 unless @st && ($st[2] & 0004);
+    open(my $fh, '<', $path) or return 1;
+    my $n = read($fh, my $data, 262145);
+    close $fh;
+    return 1 if !defined $n || $n > 262144;
+    return $data =~ /^\s*[^#\s]/m ? 1 : 0;
+}
+
+# Files of others with options: [{ name => ..., active => 1 if dnsmasq reads it }]
+sub other_configs {
+    opendir(my $d, $P{confdir}) or return [];
+    my @names = sort readdir $d;
+    closedir $d;
+    my @filters = conf_dir_filters();
+    my ($own) = $P{conffile} =~ m{([^/]+)\z};
+    my @files;
+    for my $name (@names) {
+        next if $name =~ /\A\./ || $name =~ /~\z/ || $name =~ /\A#.*#\z/s;    # never read by dnsmasq
+        my $path = "$P{confdir}/$name";
+        next if -d $path || !(-l $path || -f _);
+        next if $name eq $own || ($name eq 'dnsmasq_plugin.conf' && -l $path);    # ours, old link included
+        next unless has_options($path);
+        push @files, { name => $name, active => dnsmasq_reads($name, @filters) ? JSON::PP::true : JSON::PP::false };
+    }
+    return \@files;
+}
+
 # --- Commands -----------------------------------------------------------------------
 sub cmd_apply {
     my ($cfgfile, $dry) = @_;
@@ -442,7 +511,12 @@ sub cmd_deactivate {
 }
 
 sub cmd_stop {
-    return service_report(undef, 'weather4lox_stop_blocked') if -f $P{w4lconf};
+    my @active = map { $_->{name} } grep { $_->{active} } @{ other_configs() };
+    if (@active) {
+        my $r = service_report(undef, 'foreign_stop_blocked');
+        $r->{errors}[0]{value} = join(', ', @active);
+        return $r;
+    }
     return stop_dnsmasq() ? service_report('stopped') : service_report(undef, 'stop_failed');
 }
 
@@ -465,11 +539,15 @@ sub cmd_remove {
     return $r;
 }
 
-sub usage { print STDERR "Usage: $0 check|apply|boot|deactivate|restart|stop|remove|legacy - see header of this script\n"; exit 64; }
+sub usage { print STDERR "Usage: $0 check|apply|boot|deactivate|restart|stop|remove|legacy|foreign - see header of this script\n"; exit 64; }
 
 sub main {
-    usage() unless @_ == 1 && $_[0] =~ /\A(?:check|apply|boot|deactivate|restart|stop|remove|legacy)\z/;
+    usage() unless @_ == 1 && $_[0] =~ /\A(?:check|apply|boot|deactivate|restart|stop|remove|legacy|foreign)\z/;
     my $cmd = $_[0];
+    if ($cmd eq 'foreign') {
+        print JSON::PP->new->canonical->encode({ ok => 1, files => other_configs() }), "\n";
+        exit 0;
+    }
     if ($> != 0) { print STDERR "Must be run as root (via sudo)\n"; exit 77; }
 
     # Fixed environment; nothing is inherited from the caller.

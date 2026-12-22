@@ -7,6 +7,7 @@ package DNSmasqPlugin;
 use strict;
 use warnings;
 use JSON::PP ();
+use Fcntl qw(O_RDONLY O_NOFOLLOW O_NONBLOCK);
 
 our $VERSION = '2026.12.20';
 
@@ -68,6 +69,30 @@ sub save {
     close($o) or return 0;
     chmod 0644, $tmp;
     return rename($tmp, $file);
+}
+
+# --- Files of others in /etc/dnsmasq.d (read only) -----------------------------
+# The root helper decides which files these are ("dnsmasq-root foreign"); this
+# only adds their text for display. Names and texts stay bytes, like the JSON.
+sub foreign_files {
+    my ($confdir, $list) = @_;
+    my @sorted = ((grep { $_->{active} } @$list), (grep { !$_->{active} } @$list));
+    splice(@sorted, 20) if @sorted > 20;
+    my @files;
+    for my $f (@sorted) {
+        my $path = "$confdir/$f->{name}";
+        utf8::downgrade($path, 1);
+        my ($text, $readable) = ('', 0);
+        if (!-l $path && -f $path && sysopen(my $fh, $path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)) {
+            $readable = defined read($fh, $text, 16385);
+            close $fh;
+        }
+        my $truncated = length($text) > 16384;
+        $text = substr($text, 0, 16384) if $truncated;
+        push @files, { name => $f->{name}, active => _bool($f->{active}), text => $text,
+                       readable => _bool($readable), truncated => _bool($truncated) };
+    }
+    return \@files;
 }
 
 # --- Migration of the old plugin configuration (DNSmasq.cfg, DNSmasq_dnsmasq.cfg, DNSmasq_hosts.cfg)

@@ -21,6 +21,7 @@ my $action     = $q->url_param('action') // '';
 my $helper     = "$lbhomedir/sbin/plugins/dnsmasq/dnsmasq-root";
 my $leasefile  = "/var/lib/dnsmasq-loxberry/dnsmasq.leases";
 my $statusfile = "/var/lib/dnsmasq-loxberry/status.json";
+my $confdir    = "/etc/dnsmasq.d";
 my $json       = JSON::PP->new->canonical;
 
 # Language strings (needed for the log messages, too)
@@ -117,6 +118,15 @@ sub run_helper {
 	return $report;
 }
 
+# Files of others in /etc/dnsmasq.d, as the root helper sees them (no root needed).
+sub other_configs {
+	open(my $ph, '-|', $helper, 'foreign') or return [];
+	my $out = do { local $/; <$ph> };
+	close($ph);
+	my $r = eval { $json->decode($out // '') };
+	return ref $r eq 'HASH' && ref $r->{files} eq 'ARRAY' ? $r->{files} : [];
+}
+
 sub log_report {
 	my ($log, $report) = @_;
 	for my $e (@{ $report->{errors} || [] }) {
@@ -148,7 +158,7 @@ sub handle_action {
 			autostart => service_autostart(),
 			plugin_config => -f '/etc/dnsmasq.d/loxberry-dnsmasq.conf' ? JSON::PP::true : JSON::PP::false,
 			legacy_config => -l '/etc/dnsmasq.d/dnsmasq_plugin.conf' ? JSON::PP::true : JSON::PP::false,
-			weather4lox => -f '/etc/dnsmasq.d/weather4lox.conf' ? JSON::PP::true : JSON::PP::false,
+			foreign_active => [ map { $_->{name} } grep { $_->{active} } @{ other_configs() } ],
 			last_apply => last_apply(),
 		};
 	}
@@ -157,7 +167,8 @@ sub handle_action {
 		my $migrated = (defined $cfg->{MAIN}{migrated_from} && !-e "$lbpconfigdir/.migration_shown") ? 1 : 0;
 		if ($migrated) { if (open(my $fh, '>', "$lbpconfigdir/.migration_shown")) { close $fh; } }
 		my $report = run_helper('check', undef);
-		return { config => $cfg, report => $report, migrated => $migrated ? JSON::PP::true : JSON::PP::false };
+		my $others = DNSmasqPlugin::foreign_files($confdir, other_configs());
+		return { config => $cfg, report => $report, others => $others, migrated => $migrated ? JSON::PP::true : JSON::PP::false };
 	}
 
 	if ($action eq 'leases') {
